@@ -15,6 +15,7 @@ import {
   filterLancamentos,
   formatCompetenciaLabel,
   getAvailableCompetencias,
+  getLancamentoPeriodMonth,
   normalizeCreditCards,
   parseBankStatementText,
   parseBrazilianCurrency,
@@ -294,4 +295,151 @@ test('applyCardBillingToDraft resolves mentioned or default card and expandInsta
   assert.equal(normalized.filter((c) => c.padrao).length, 1);
   assert.equal(normalized.find((c) => c.padrao)?.nome, 'Itaú');
 });
+
+test('Consumo vs Caixa view modes group credit card purchases and installments accurately without mutating records', () => {
+  const sample = [
+    // Salary in 2026-12
+    {
+      id: 'rec_1',
+      tipo: 'receita' as const,
+      dataCompra: '2026-12-05',
+      competencia: '2026-12',
+      estabelecimento: 'Empresa Tech',
+      detalhe: 'Salário',
+      categoria: 'Salário',
+      subcategoria: 'Salário Mensal',
+      formaPagamento: 'Transferência' as const,
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 5000,
+      recorrente: true,
+      conciliado: 'conciliado' as const,
+      criadoEm: '2026-12-05T08:00:00.000Z',
+    },
+    // Pix expense in 2026-12
+    {
+      id: 'pix_1',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-10',
+      competencia: '2026-12',
+      estabelecimento: 'Mercado Bairro',
+      detalhe: 'Compras Pix',
+      categoria: 'Alimentação',
+      subcategoria: 'Supermercado',
+      formaPagamento: 'Pix' as const,
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 200,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-10T10:00:00.000Z',
+    },
+    // Single credit card purchase on Dec 28 -> invoice due in Feb 2027
+    {
+      id: 'cc_late',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-28',
+      competencia: '2027-02',
+      estabelecimento: 'Restaurante Natal',
+      detalhe: 'Jantar',
+      categoria: 'Alimentação',
+      subcategoria: 'Restaurantes',
+      formaPagamento: 'Crédito' as const,
+      cartaoNome: 'Nubank',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 150,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-28T20:00:00.000Z',
+    },
+    // 2x credit installment bought on Dec 15 -> invoices in Jan 2027 & Feb 2027
+    {
+      id: 'cc_inst_1',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-15',
+      competencia: '2027-01',
+      estabelecimento: 'Centauro',
+      detalhe: 'Tênis',
+      categoria: 'Compras',
+      subcategoria: 'Vestuário & Calçados',
+      formaPagamento: 'Crédito' as const,
+      cartaoNome: 'Nubank',
+      parcelaAtual: 1,
+      totalParcelas: 2,
+      valor: 120,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-15T12:00:00.000Z',
+    },
+    {
+      id: 'cc_inst_2',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-15',
+      competencia: '2027-02',
+      estabelecimento: 'Centauro',
+      detalhe: 'Tênis',
+      categoria: 'Compras',
+      subcategoria: 'Vestuário & Calçados',
+      formaPagamento: 'Crédito' as const,
+      cartaoNome: 'Nubank',
+      parcelaAtual: 2,
+      totalParcelas: 2,
+      valor: 120,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-15T12:00:00.000Z',
+    },
+  ];
+
+  // Period month helper
+  assert.equal(getLancamentoPeriodMonth(sample[2], 'consumo'), '2026-12');
+  assert.equal(getLancamentoPeriodMonth(sample[2], 'caixa'), '2027-02');
+
+  // Dashboard Metrics in 2026-12:
+  // Consumo includes Pix (200) + late CC (150) + both Centauro installments (240) = 590
+  const consumoDec = computeDashboardMetrics(sample, '2026-12', null, 'consumo');
+  assert.equal(consumoDec.totalReceitas, 5000);
+  assert.equal(consumoDec.totalDespesas, 590);
+  assert.equal(consumoDec.balancoMes, 4410);
+
+  // Caixa in 2026-12 includes ONLY Pix (200), while CC entries fall in 2027-01 (120) and 2027-02 (270)
+  const caixaDec = computeDashboardMetrics(sample, '2026-12', null, 'caixa');
+  assert.equal(caixaDec.totalReceitas, 5000);
+  assert.equal(caixaDec.totalDespesas, 200);
+  assert.equal(caixaDec.balancoMes, 4800);
+
+  const caixaFeb = computeDashboardMetrics(sample, '2027-02', null, 'caixa');
+  assert.equal(caixaFeb.totalDespesas, 270);
+
+  // Payment breakdown & daily pace update with viewMode
+  const payConsumo = computePaymentMethodBreakdown(sample, '2026-12', 'consumo');
+  assert.equal(payConsumo.find((p) => p.forma === 'Crédito')?.total, 390);
+  const payCaixa = computePaymentMethodBreakdown(sample, '2026-12', 'caixa');
+  assert.equal(payCaixa.find((p) => p.forma === 'Crédito'), undefined);
+
+  const paceConsumo = computeDailySpendingPace(sample, '2026-12', 'consumo');
+  const paceCaixa = computeDailySpendingPace(sample, '2026-12', 'caixa');
+  assert.equal(paceConsumo.totalAtual, 590);
+  assert.equal(paceCaixa.totalAtual, 200);
+
+  // Evolution & available months reflect active mode
+  assert.deepEqual(getAvailableCompetencias(sample, 'consumo'), ['2026-12']);
+  assert.deepEqual(getAvailableCompetencias(sample, 'caixa'), ['2026-12', '2027-01', '2027-02']);
+
+  const evoCaixa = computeMonthlyEvolution(sample, ['2026-12', '2027-01', '2027-02'], 'caixa');
+  assert.deepEqual(
+    evoCaixa.map((p) => p.custo),
+    [200, 120, 270]
+  );
+
+  // List filtering respects viewMode and preserves installment badges
+  const listConsumo = filterLancamentos(sample, { competencia: '2026-12', viewMode: 'consumo' });
+  assert.equal(listConsumo.length, 5);
+  assert.equal(listConsumo.filter((i) => i.estabelecimento === 'Centauro').length, 2);
+
+  const listCaixa = filterLancamentos(sample, { competencia: '2026-12', viewMode: 'caixa' });
+  assert.equal(listCaixa.length, 2);
+});
+
 

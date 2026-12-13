@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { CalendarDays, ChevronLeft, ChevronRight, TrendingUp } from 'lucide-react';
-import type { Lancamento } from '../types/finance';
+import type { Lancamento, ViewMode } from '../types/finance';
 import {
   addMonthsToCompetencia,
   formatCompetenciaLabel,
@@ -8,13 +8,16 @@ import {
 } from '../utils/finance';
 import { DashboardCurrentMonthTab } from './DashboardCurrentMonthTab';
 import { DashboardEvolutionTab } from './DashboardEvolutionTab';
+import { ViewModeToggle } from './ViewModeToggle';
 
 type DashboardSubTab = 'mes_atual' | 'evolucao';
 
 interface DashboardViewProps {
   lancamentos: Lancamento[];
   competencia: string;
+  viewMode: ViewMode;
   theme?: 'light' | 'dark';
+  onChangeViewMode: (mode: ViewMode) => void;
   onChangeCompetencia: (comp: string) => void;
   onNavigateQuickAdd: () => void;
   onNavigateReconcile: () => void;
@@ -23,7 +26,9 @@ interface DashboardViewProps {
 export const DashboardView: React.FC<DashboardViewProps> = ({
   lancamentos,
   competencia,
+  viewMode,
   theme = 'light',
+  onChangeViewMode,
   onChangeCompetencia,
   onNavigateQuickAdd,
   onNavigateReconcile,
@@ -53,7 +58,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
 
   return (
     <div className="space-y-6">
-      {/* Top Header, Sub-tabs (Mês Atual | Evolução), & Month Navigator */}
+      {/* Top Header, Sub-tabs (Mês Atual | Evolução), Month Navigator & Consumo/Caixa Toggle */}
       <div className="flex flex-col gap-4">
         <div className="flex flex-col gap-3.5 sm:flex-row sm:items-center sm:justify-between">
           <div>
@@ -106,45 +111,53 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
           </div>
         </div>
 
-        {/* Month Selector Bar (visible on Mês Atual) */}
-        {subTab === 'mes_atual' && (
-          <div className="flex flex-wrap items-center gap-2.5">
-            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
-              <button
-                type="button"
-                onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, -1))}
-                aria-label="Mês anterior"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-              <span
-                data-testid="active-competencia-label"
-                className="min-w-[136px] px-2 text-center text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap"
-              >
-                {formatCompetenciaLabel(competencia)}
-              </span>
-              <button
-                type="button"
-                onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, 1))}
-                aria-label="Próximo mês"
-                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
+        {/* Month Selector & Consumo/Caixa Segmented Control */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+          {subTab === 'mes_atual' && (
+            <div className="flex flex-wrap items-center gap-2.5">
+              <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, -1))}
+                  aria-label="Mês anterior"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <span
+                  data-testid="active-competencia-label"
+                  className="min-w-[136px] px-2 text-center text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap"
+                >
+                  {formatCompetenciaLabel(competencia)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, 1))}
+                  aria-label="Próximo mês"
+                  className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
 
-            {!isCurrentMonth && (
-              <button
-                type="button"
-                onClick={() => onChangeCompetencia(currentMonth)}
-                className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors min-h-[40px] whitespace-nowrap shrink-0"
-              >
-                Mês atual
-              </button>
-            )}
-          </div>
-        )}
+              {!isCurrentMonth && (
+                <button
+                  type="button"
+                  onClick={() => onChangeCompetencia(currentMonth)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors min-h-[40px] whitespace-nowrap shrink-0"
+                >
+                  Mês atual
+                </button>
+              )}
+            </div>
+          )}
+
+          <ViewModeToggle
+            viewMode={viewMode}
+            onChange={onChangeViewMode}
+            align={subTab === 'mes_atual' ? 'end' : 'start'}
+          />
+        </div>
       </div>
 
       {/* Active Sub-tab Panel */}
@@ -152,6 +165,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <DashboardCurrentMonthTab
           lancamentos={lancamentos}
           competencia={competencia}
+          viewMode={viewMode}
           isDark={isDark}
           chartTooltipStyle={chartTooltipStyle}
           chartTickColor={chartTickColor}
@@ -163,6 +177,7 @@ export const DashboardView: React.FC<DashboardViewProps> = ({
         <DashboardEvolutionTab
           lancamentos={lancamentos}
           activeCompetencia={competencia}
+          viewMode={viewMode}
           isDark={isDark}
           chartTickColor={chartTickColor}
           onNavigateQuickAdd={onNavigateQuickAdd}

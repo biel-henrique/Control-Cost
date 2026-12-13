@@ -10,6 +10,8 @@ export type FormaPagamento =
 
 export type ConciliacaoStatus = 'pendente' | 'conciliado' | 'so_extrato';
 
+export type ViewMode = 'consumo' | 'caixa';
+
 export interface Lancamento {
   id: string;
   tipo: TipoLancamento;

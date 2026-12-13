@@ -19,7 +19,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { Lancamento } from '../types/finance';
+import type { Lancamento, ViewMode } from '../types/finance';
 import {
   addMonthsToCompetencia,
   computeCategoryVariation,
@@ -36,6 +36,7 @@ import {
 interface DashboardEvolutionTabProps {
   lancamentos: Lancamento[];
   activeCompetencia: string;
+  viewMode: ViewMode;
   isDark: boolean;
   chartTickColor: string;
   onNavigateQuickAdd: () => void;
@@ -109,13 +110,14 @@ const MonthlyEvolutionTooltip: React.FC<EvolutionTooltipProps> = ({ active, payl
 export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
   lancamentos,
   activeCompetencia,
+  viewMode,
   isDark,
   chartTickColor,
   onNavigateQuickAdd,
 }) => {
   const availableMonths = useMemo(
-    () => getAvailableCompetencias(lancamentos),
-    [lancamentos]
+    () => getAvailableCompetencias(lancamentos, viewMode),
+    [lancamentos, viewMode]
   );
 
   const [revealed, setRevealed] = useState(false);
@@ -203,8 +205,8 @@ export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
   };
 
   const evolutionPoints = useMemo(
-    () => computeMonthlyEvolution(lancamentos, sortedSelected),
-    [lancamentos, sortedSelected]
+    () => computeMonthlyEvolution(lancamentos, sortedSelected, viewMode),
+    [lancamentos, sortedSelected, viewMode]
   );
 
   const periodTotals = useMemo(() => {
@@ -240,8 +242,8 @@ export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
   const comparisonReference = customPair?.reference || defaultComparisonPair.reference;
 
   const categoryVariations = useMemo(
-    () => computeCategoryVariation(lancamentos, comparisonCurrent, comparisonReference),
-    [lancamentos, comparisonCurrent, comparisonReference]
+    () => computeCategoryVariation(lancamentos, comparisonCurrent, comparisonReference, viewMode),
+    [lancamentos, comparisonCurrent, comparisonReference, viewMode]
   );
 
   const variationTotals = useMemo(() => {
@@ -282,7 +284,7 @@ export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
     );
   }
 
-  const chartKey = `evo-${sortedSelected.join('_')}`;
+  const chartKey = `evo-${viewMode}-${sortedSelected.join('_')}`;
 
   return (
     <div className="space-y-6">

@@ -7,6 +7,7 @@ import {
   Lancamento,
   ParsedExpenseDraft,
   TipoLancamento,
+  ViewMode,
 } from '../types/finance';
 
 const MESES_PT = [
@@ -739,14 +740,41 @@ export interface DashboardMetrics {
   upcomingInstallments: UpcomingInstallmentMonth[];
 }
 
+/**
+ * Returns the effective YYYY-MM grouping period for an entry based on the active view mode:
+ * - 'consumo': groups all entries (including credit card purchases/installments) by the purchase month (dataCompra).
+ * - 'caixa': preserves billing competence (credit card entries appear in their invoice due month).
+ */
+export function getLancamentoPeriodMonth(
+  item: Pick<Lancamento, 'dataCompra' | 'competencia'>,
+  viewMode: ViewMode = 'caixa'
+): string {
+  const purchaseMonth = /^\d{4}-\d{2}-\d{2}$/.test(item.dataCompra || '')
+    ? item.dataCompra.slice(0, 7)
+    : '';
+  const billingMonth = /^\d{4}-\d{2}$/.test(item.competencia || '')
+    ? item.competencia
+    : '';
+
+  if (viewMode === 'consumo') {
+    return purchaseMonth || billingMonth;
+  }
+  return billingMonth || purchaseMonth;
+}
+
 export function computeDashboardMetrics(
   lancamentos: Lancamento[],
   competencia: string,
-  selectedCategory: string | null = null
+  selectedCategory: string | null = null,
+  viewMode: ViewMode = 'caixa'
 ): DashboardMetrics {
-  const monthItems = lancamentos.filter((l) => l.competencia === competencia);
+  const monthItems = lancamentos.filter(
+    (l) => getLancamentoPeriodMonth(l, viewMode) === competencia
+  );
   const prevComp = addMonthsToCompetencia(competencia, -1);
-  const prevItems = lancamentos.filter((l) => l.competencia === prevComp);
+  const prevItems = lancamentos.filter(
+    (l) => getLancamentoPeriodMonth(l, viewMode) === prevComp
+  );
 
   const monthReceitas = monthItems.filter((l) => l.tipo === 'receita');
   const monthDespesas = monthItems.filter((l) => l.tipo !== 'receita');
@@ -976,10 +1004,11 @@ function normalizePaymentBucket(forma: FormaPagamento | string): PaymentMethodBu
 
 export function computePaymentMethodBreakdown(
   lancamentos: Lancamento[],
-  competencia: string
+  competencia: string,
+  viewMode: ViewMode = 'caixa'
 ): PaymentMethodSummary[] {
   const monthDespesas = lancamentos.filter(
-    (l) => l.competencia === competencia && l.tipo !== 'receita'
+    (l) => getLancamentoPeriodMonth(l, viewMode) === competencia && l.tipo !== 'receita'
   );
   const totalDespesas = roundCents(monthDespesas.reduce((sum, item) => sum + item.valor, 0));
 
@@ -1028,7 +1057,8 @@ function extractClampedDay(isoDate: string, maxDay: number): number {
 
 export function computeDailySpendingPace(
   lancamentos: Lancamento[],
-  competencia: string
+  competencia: string,
+  viewMode: ViewMode = 'caixa'
 ): DailySpendingPaceResult {
   const prevComp = addMonthsToCompetencia(competencia, -1);
   const daysInCurrent = getDaysInCompetencia(competencia);
@@ -1039,10 +1069,11 @@ export function computeDailySpendingPace(
 
   for (const item of lancamentos) {
     if (item.tipo === 'receita') continue;
-    if (item.competencia === competencia) {
+    const periodMonth = getLancamentoPeriodMonth(item, viewMode);
+    if (periodMonth === competencia) {
       const day = extractClampedDay(item.dataCompra, daysInCurrent);
       currentDaily[day] = roundCents(currentDaily[day] + item.valor);
-    } else if (item.competencia === prevComp) {
+    } else if (periodMonth === prevComp) {
       const rawDay = extractClampedDay(item.dataCompra, daysInPrev);
       const mappedDay = Math.min(rawDay, daysInCurrent);
       prevDaily[mappedDay] = roundCents(prevDaily[mappedDay] + item.valor);
@@ -1075,11 +1106,15 @@ export function computeDailySpendingPace(
   };
 }
 
-export function getAvailableCompetencias(lancamentos: Lancamento[]): string[] {
+export function getAvailableCompetencias(
+  lancamentos: Lancamento[],
+  viewMode: ViewMode = 'caixa'
+): string[] {
   const set = new Set<string>();
   for (const item of lancamentos) {
-    if (/^\d{4}-\d{2}$/.test(item.competencia)) {
-      set.add(item.competencia);
+    const period = getLancamentoPeriodMonth(item, viewMode);
+    if (/^\d{4}-\d{2}$/.test(period)) {
+      set.add(period);
     }
   }
   return Array.from(set).sort((a, b) => a.localeCompare(b));
@@ -1098,7 +1133,8 @@ export interface MonthlyEvolutionPoint {
 
 export function computeMonthlyEvolution(
   lancamentos: Lancamento[],
-  selectedCompetencias: string[]
+  selectedCompetencias: string[],
+  viewMode: ViewMode = 'caixa'
 ): MonthlyEvolutionPoint[] {
   const uniqueSorted = Array.from(
     new Set(selectedCompetencias.filter((c) => /^\d{4}-\d{2}$/.test(c)))
@@ -1111,7 +1147,7 @@ export function computeMonthlyEvolution(
     let despesasCount = 0;
 
     for (const item of lancamentos) {
-      if (item.competencia !== comp) continue;
+      if (getLancamentoPeriodMonth(item, viewMode) !== comp) continue;
       if (item.tipo === 'receita') {
         recebido = roundCents(recebido + item.valor);
         receitasCount += 1;
@@ -1147,7 +1183,8 @@ export interface CategoryVariationItem {
 export function computeCategoryVariation(
   lancamentos: Lancamento[],
   currentComp: string,
-  referenceComp: string
+  referenceComp: string,
+  viewMode: ViewMode = 'caixa'
 ): CategoryVariationItem[] {
   const currentMap = new Map<string, number>();
   const refMap = new Map<string, number>();
@@ -1155,9 +1192,10 @@ export function computeCategoryVariation(
   for (const item of lancamentos) {
     if (item.tipo === 'receita') continue;
     const cat = item.categoria || 'Outros';
-    if (item.competencia === currentComp) {
+    const period = getLancamentoPeriodMonth(item, viewMode);
+    if (period === currentComp) {
       currentMap.set(cat, roundCents((currentMap.get(cat) || 0) + item.valor));
-    } else if (item.competencia === referenceComp) {
+    } else if (period === referenceComp) {
       refMap.set(cat, roundCents((refMap.get(cat) || 0) + item.valor));
     }
   }
@@ -1202,6 +1240,7 @@ export function computeCategoryVariation(
 
 export interface LancamentoFilterOptions {
   competencia?: string | 'todos';
+  viewMode?: ViewMode;
   tipo?: TipoLancamento | 'todos';
   search?: string;
   status?: ConciliacaoStatus | 'todos';
@@ -1215,10 +1254,15 @@ export function filterLancamentos(
   filters: LancamentoFilterOptions
 ): Lancamento[] {
   const q = (filters.search || '').trim().toLowerCase();
+  const mode: ViewMode = filters.viewMode ?? 'caixa';
 
   return lancamentos
     .filter((item) => {
-      if (filters.competencia && filters.competencia !== 'todos' && item.competencia !== filters.competencia) {
+      if (
+        filters.competencia &&
+        filters.competencia !== 'todos' &&
+        getLancamentoPeriodMonth(item, mode) !== filters.competencia
+      ) {
         return false;
       }
       if (filters.tipo && filters.tipo !== 'todos') {

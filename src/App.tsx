@@ -17,7 +17,7 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import type { CreditCardConfig, Lancamento } from './types/finance';
+import type { CreditCardConfig, Lancamento, ViewMode } from './types/finance';
 import { getCurrentCompetencia, normalizeCreditCards } from './utils/finance';
 import { buildDemoSeedCreditCards, buildDemoSeedLancamentos } from './utils/seedData';
 import {
@@ -48,6 +48,7 @@ const DEMO_STORAGE_KEY = 'finfluxo_demo_lancamentos_v3';
 const DEMO_KEY_STORAGE = 'finfluxo_demo_gemini_key_v1';
 const DEMO_CARDS_STORAGE = 'finfluxo_demo_cards_v1';
 const THEME_STORAGE_KEY = 'finfluxo_theme_v1';
+const VIEW_MODE_STORAGE_KEY = 'finfluxo_view_mode_v1';
 
 function loadDemoCreditCards(): CreditCardConfig[] {
   try {
@@ -123,8 +124,28 @@ export default function App() {
   const [lastSavedNotice, setLastSavedNotice] = useState<{
     estabelecimento: string;
     competencia: string;
+    dataCompra: string;
     count: number;
   } | null>(null);
+
+  const [viewMode, setViewMode] = useState<ViewMode>(() => {
+    if (typeof window === 'undefined') return 'consumo';
+    try {
+      const stored = localStorage.getItem(VIEW_MODE_STORAGE_KEY);
+      if (stored === 'caixa' || stored === 'consumo') return stored;
+    } catch {
+      // ignore storage read errors
+    }
+    return 'consumo';
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(VIEW_MODE_STORAGE_KEY, viewMode);
+    } catch {
+      // ignore storage write errors
+    }
+  }, [viewMode]);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
@@ -322,6 +343,7 @@ export default function App() {
     setLastSavedNotice({
       estabelecimento: first.estabelecimento,
       competencia: first.competencia,
+      dataCompra: first.dataCompra,
       count: entries.length,
     });
 
@@ -609,7 +631,9 @@ export default function App() {
                 <DashboardView
                   lancamentos={lancamentos}
                   competencia={competencia}
+                  viewMode={viewMode}
                   theme={theme}
+                  onChangeViewMode={setViewMode}
                   onChangeCompetencia={setCompetencia}
                   onNavigateQuickAdd={() => setActiveTab('chat')}
                   onNavigateReconcile={() => setActiveTab('conciliacao')}
@@ -634,6 +658,8 @@ export default function App() {
                 <LancamentosListView
                   lancamentos={lancamentos}
                   competencia={competencia}
+                  viewMode={viewMode}
+                  onChangeViewMode={setViewMode}
                   creditCards={creditCards}
                   lastSavedNotice={lastSavedNotice}
                   onDismissLastSavedNotice={() => setLastSavedNotice(null)}

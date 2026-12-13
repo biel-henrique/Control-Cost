@@ -25,7 +25,7 @@ import {
   TrendingUp,
   Wallet,
 } from 'lucide-react';
-import type { Lancamento } from '../types/finance';
+import type { Lancamento, ViewMode } from '../types/finance';
 import {
   computeDailySpendingPace,
   computeDashboardMetrics,
@@ -40,6 +40,7 @@ import {
 interface DashboardCurrentMonthTabProps {
   lancamentos: Lancamento[];
   competencia: string;
+  viewMode: ViewMode;
   isDark: boolean;
   chartTooltipStyle: React.CSSProperties;
   chartTickColor: string;
@@ -114,6 +115,7 @@ const DailyPaceTooltip: React.FC<PaceTooltipProps> = ({
 export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> = ({
   lancamentos,
   competencia,
+  viewMode,
   isDark,
   chartTooltipStyle,
   chartTickColor,
@@ -125,7 +127,7 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
   const [chartType, setChartType] = useState<'pizza' | 'barras'>('pizza');
   const [barsReady, setBarsReady] = useState(false);
 
-  // Reset drill-down and replay progressive bar fill whenever the selected month changes
+  // Reset drill-down and replay progressive bar fill whenever the selected month or viewMode changes
   useEffect(() => {
     setSelectedCategory(null);
     setBarsReady(false);
@@ -140,21 +142,21 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
       cancelAnimationFrame(raf1);
       cancelAnimationFrame(raf2);
     };
-  }, [competencia]);
+  }, [competencia, viewMode]);
 
   const metrics = useMemo(
-    () => computeDashboardMetrics(lancamentos, competencia, selectedCategory),
-    [lancamentos, competencia, selectedCategory]
+    () => computeDashboardMetrics(lancamentos, competencia, selectedCategory, viewMode),
+    [lancamentos, competencia, selectedCategory, viewMode]
   );
 
   const paymentBreakdown = useMemo(
-    () => computePaymentMethodBreakdown(lancamentos, competencia),
-    [lancamentos, competencia]
+    () => computePaymentMethodBreakdown(lancamentos, competencia, viewMode),
+    [lancamentos, competencia, viewMode]
   );
 
   const dailyPace = useMemo(
-    () => computeDailySpendingPace(lancamentos, competencia),
-    [lancamentos, competencia]
+    () => computeDailySpendingPace(lancamentos, competencia, viewMode),
+    [lancamentos, competencia, viewMode]
   );
 
   const handleSelectCategory = (cat: string) => {
@@ -415,7 +417,7 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
                 <div className="sm:col-span-6 h-[240px] w-full min-w-0 relative">
                   <ResponsiveContainer width="100%" height={240} minWidth={200}>
                     {chartType === 'pizza' ? (
-                      <PieChart key={`pie-${competencia}`}>
+                      <PieChart key={`pie-${competencia}-${viewMode}`}>
                         <Pie
                           data={metrics.byCategory}
                           dataKey="total"
@@ -456,7 +458,7 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
                       </PieChart>
                     ) : (
                       <BarChart
-                        key={`catbar-${competencia}`}
+                        key={`catbar-${competencia}-${viewMode}`}
                         data={metrics.byCategory}
                         layout="vertical"
                         margin={{ top: 4, right: 12, left: 0, bottom: 4 }}
@@ -707,7 +709,7 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
               <div className="mt-4 h-[240px] w-full min-w-0">
                 <ResponsiveContainer width="100%" height={240} minWidth={200}>
                   <LineChart
-                    key={`pace-${competencia}`}
+                    key={`pace-${competencia}-${viewMode}`}
                     data={dailyPace.points}
                     margin={{ top: 10, right: 12, left: 0, bottom: 4 }}
                   >

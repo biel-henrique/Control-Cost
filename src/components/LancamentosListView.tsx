@@ -22,6 +22,7 @@ import {
   type FormaPagamento,
   type Lancamento,
   type TipoLancamento,
+  type ViewMode,
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
@@ -30,18 +31,24 @@ import {
   filterLancamentos,
   formatBRL,
   formatCompetenciaLabel,
+  formatCompetenciaShort,
   formatDateBR,
   formatSignedBRL,
+  getLancamentoPeriodMonth,
   validateExpenseDraft,
 } from '../utils/finance';
+import { ViewModeToggle } from './ViewModeToggle';
 
 interface LancamentosListViewProps {
   lancamentos: Lancamento[];
   competencia: string;
+  viewMode: ViewMode;
+  onChangeViewMode: (mode: ViewMode) => void;
   creditCards?: CreditCardConfig[];
   lastSavedNotice?: {
     estabelecimento: string;
     competencia: string;
+    dataCompra: string;
     count: number;
   } | null;
   onDismissLastSavedNotice?: () => void;
@@ -75,6 +82,8 @@ const STATUS_META: Record<
 export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
   lancamentos,
   competencia,
+  viewMode,
+  onChangeViewMode,
   creditCards = [],
   lastSavedNotice = null,
   onDismissLastSavedNotice,
@@ -100,13 +109,18 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
     () =>
       filterLancamentos(lancamentos, {
         competencia: scope === 'mes' ? competencia : 'todos',
+        viewMode,
         tipo: tipoFilter,
         search,
         status: statusFilter,
         categoria: categoryFilter,
       }),
-    [lancamentos, scope, competencia, tipoFilter, search, statusFilter, categoryFilter]
+    [lancamentos, scope, competencia, viewMode, tipoFilter, search, statusFilter, categoryFilter]
   );
+
+  const noticeTargetMonth = lastSavedNotice
+    ? getLancamentoPeriodMonth(lastSavedNotice, viewMode)
+    : null;
 
   const filteredBalance = useMemo(
     () =>
@@ -158,143 +172,153 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
 
   return (
     <div className="space-y-5">
-      {/* Header & Month Scope */}
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Lançamentos
-          </h1>
-          <p className="mt-0.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
-            <span>
-              {filtered.length} {filtered.length === 1 ? 'registro' : 'registros'}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="text-emerald-700 dark:text-emerald-400 font-mono font-medium">
-              Recebido +{formatBRL(filteredBalance.totalEntradas)}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
-              Custos {formatBRL(filteredBalance.totalSaidas)}
-            </span>
-            <span aria-hidden="true">·</span>
-            <span
-              data-testid="list-balanco-summary"
-              className={`font-mono font-semibold ${
-                filteredBalance.balanco >= 0
-                  ? 'text-teal-700 dark:text-teal-400'
-                  : 'text-rose-700 dark:text-rose-400'
-              }`}
-            >
-              Balanço {formatSignedBRL(filteredBalance.balanco)}
-            </span>
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2.5">
-          <div
-            role="group"
-            aria-label="Período exibido"
-            className="inline-flex items-center rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1"
-          >
-            <button
-              type="button"
-              onClick={() => setScope('mes')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                scope === 'mes'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Por mês
-            </button>
-            <button
-              type="button"
-              onClick={() => setScope('todos')}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
-                scope === 'todos'
-                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
-                  : 'text-slate-600 dark:text-slate-400'
-              }`}
-            >
-              Todos
-            </button>
+      {/* Header, Month Scope & Consumo/Caixa Toggle */}
+      <div className="flex flex-col gap-3.5">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Lançamentos
+            </h1>
+            <p className="mt-0.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+              <span data-testid="list-count-summary">
+                {filtered.length} {filtered.length === 1 ? 'registro' : 'registros'}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span className="text-emerald-700 dark:text-emerald-400 font-mono font-medium">
+                Recebido +{formatBRL(filteredBalance.totalEntradas)}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                data-testid="list-custos-summary"
+                className="font-mono font-medium text-slate-800 dark:text-slate-200"
+              >
+                Custos {formatBRL(filteredBalance.totalSaidas)}
+              </span>
+              <span aria-hidden="true">·</span>
+              <span
+                data-testid="list-balanco-summary"
+                className={`font-mono font-semibold ${
+                  filteredBalance.balanco >= 0
+                    ? 'text-teal-700 dark:text-teal-400'
+                    : 'text-rose-700 dark:text-rose-400'
+                }`}
+              >
+                Balanço {formatSignedBRL(filteredBalance.balanco)}
+              </span>
+            </p>
           </div>
 
-          {scope === 'mes' && (
-            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+          <div className="flex flex-wrap items-center gap-2.5">
+            <div
+              role="group"
+              aria-label="Período exibido"
+              className="inline-flex items-center rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1"
+            >
               <button
                 type="button"
-                onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, -1))}
-                aria-label="Mês anterior"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => setScope('mes')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  scope === 'mes'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
               >
-                <ChevronLeft className="h-4 w-4" />
+                Por mês
               </button>
-              <span className="min-w-[126px] px-2 text-center text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-                {formatCompetenciaLabel(competencia)}
-              </span>
               <button
                 type="button"
-                onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, 1))}
-                aria-label="Próximo mês"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                onClick={() => setScope('todos')}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                  scope === 'todos'
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400'
+                }`}
               >
-                <ChevronRight className="h-4 w-4" />
+                Todos
               </button>
             </div>
-          )}
-        </div>
-      </div>
 
-      {scope === 'mes' && lastSavedNotice && lastSavedNotice.competencia !== competencia && (
-        <div
-          role="status"
-          data-testid="list-saved-other-month-banner"
-          className="rounded-2xl border border-teal-200 dark:border-teal-900 bg-teal-50/90 dark:bg-teal-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-teal-900 dark:text-teal-200"
-        >
-          <p className="leading-relaxed">
-            Seu último lançamento{' '}
-            <strong className="font-semibold">"{lastSavedNotice.estabelecimento}"</strong> foi salvo na
-            fatura de{' '}
-            <strong className="font-semibold">
-              {formatCompetenciaLabel(lastSavedNotice.competencia)}
-            </strong>
-            .
-          </p>
-          <div className="flex items-center gap-2 shrink-0">
-            <button
-              type="button"
-              onClick={() => {
-                onChangeCompetencia(lastSavedNotice.competencia);
-                onDismissLastSavedNotice?.();
-              }}
-              className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 transition-colors whitespace-nowrap min-h-[34px]"
-            >
-              Ver {formatCompetenciaLabel(lastSavedNotice.competencia)}
-            </button>
-            <button
-              type="button"
-              onClick={() => {
-                setScope('todos');
-                onDismissLastSavedNotice?.();
-              }}
-              className="rounded-lg border border-teal-300 dark:border-teal-800 px-2.5 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 hover:bg-teal-100/70 dark:hover:bg-teal-900/40 transition-colors whitespace-nowrap min-h-[34px]"
-            >
-              Ver todos
-            </button>
-            {onDismissLastSavedNotice && (
-              <button
-                type="button"
-                onClick={onDismissLastSavedNotice}
-                aria-label="Dispensar aviso"
-                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-teal-700 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-900/40"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
+            {scope === 'mes' && (
+              <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+                <button
+                  type="button"
+                  onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, -1))}
+                  aria-label="Mês anterior"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ChevronLeft className="h-4 w-4" />
+                </button>
+                <span className="min-w-[126px] px-2 text-center text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                  {formatCompetenciaLabel(competencia)}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, 1))}
+                  aria-label="Próximo mês"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+                >
+                  <ChevronRight className="h-4 w-4" />
+                </button>
+              </div>
             )}
           </div>
         </div>
-      )}
+
+        <ViewModeToggle viewMode={viewMode} onChange={onChangeViewMode} align="start" />
+      </div>
+
+      {scope === 'mes' &&
+        lastSavedNotice &&
+        noticeTargetMonth &&
+        noticeTargetMonth !== competencia && (
+          <div
+            role="status"
+            data-testid="list-saved-other-month-banner"
+            className="rounded-2xl border border-teal-200 dark:border-teal-900 bg-teal-50/90 dark:bg-teal-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-teal-900 dark:text-teal-200"
+          >
+            <p className="leading-relaxed">
+              Seu último lançamento{' '}
+              <strong className="font-semibold">"{lastSavedNotice.estabelecimento}"</strong> foi
+              salvo em{' '}
+              <strong className="font-semibold">
+                {formatCompetenciaLabel(noticeTargetMonth)}
+              </strong>
+              .
+            </p>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  onChangeCompetencia(noticeTargetMonth);
+                  onDismissLastSavedNotice?.();
+                }}
+                className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 transition-colors whitespace-nowrap min-h-[34px]"
+              >
+                Ver {formatCompetenciaLabel(noticeTargetMonth)}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setScope('todos');
+                  onDismissLastSavedNotice?.();
+                }}
+                className="rounded-lg border border-teal-300 dark:border-teal-800 px-2.5 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 hover:bg-teal-100/70 dark:hover:bg-teal-900/40 transition-colors whitespace-nowrap min-h-[34px]"
+              >
+                Ver todos
+              </button>
+              {onDismissLastSavedNotice && (
+                <button
+                  type="button"
+                  onClick={onDismissLastSavedNotice}
+                  aria-label="Dispensar aviso"
+                  className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-teal-700 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-900/40"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </div>
+        )}
 
       {/* Filter Bar */}
       <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
@@ -428,8 +452,13 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                       >
                         <td className="py-3.5 pl-5 pr-3 font-mono text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
                           <div>{formatDateBR(item.dataCompra)}</div>
-                          {scope === 'todos' && (
-                            <div className="text-[11px] text-slate-400">{item.competencia}</div>
+                          {(scope === 'todos' ||
+                            (viewMode === 'consumo' &&
+                              item.formaPagamento === 'Crédito' &&
+                              item.competencia !== item.dataCompra.slice(0, 7))) && (
+                            <div className="text-[11px] text-slate-400">
+                              Fatura {formatCompetenciaShort(item.competencia)}
+                            </div>
                           )}
                         </td>
                         <td className="py-3.5 px-3 max-w-[260px]">
