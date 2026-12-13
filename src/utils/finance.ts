@@ -359,6 +359,12 @@ export function applyCardBillingToDraft(
   cards: CreditCardConfig[],
   rawText?: string
 ): ParsedExpenseDraft {
+  if (!draft || typeof draft !== 'object') {
+    throw new Error(
+      'Não foi possível interpretar o lançamento retornado pela IA. Tente novamente.'
+    );
+  }
+  const safeCards = Array.isArray(cards) ? cards : [];
   const isReceita = draft.tipo === 'receita';
   if (isReceita) {
     return {
@@ -376,7 +382,7 @@ export function applyCardBillingToDraft(
   // If user mentioned a registered card name in text/voice, ensure Crédito is selected unless they explicitly said débito/pix/etc.
   const matchedExplicitCard =
     draft.cartaoNome || rawText
-      ? cards
+      ? safeCards
           .slice()
           .sort((a, b) => b.nome.length - a.nome.length)
           .find((c) => {
@@ -413,7 +419,7 @@ export function applyCardBillingToDraft(
     };
   }
 
-  const card = matchedExplicitCard || resolveCreditCard(cards, {
+  const card = matchedExplicitCard || resolveCreditCard(safeCards, {
     cartaoId: draft.cartaoId,
     cartaoNome: draft.cartaoNome,
     rawText,

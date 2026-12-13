@@ -4,6 +4,12 @@ import http from 'http';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import {
+  normalizeParsedDraft,
+  normalizeReconciliationPayload,
+  normalizeVoiceParsedResponse,
+  parseGeminiJsonPayload,
+} from './src/utils/aiParser';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -159,6 +165,7 @@ async function createApp() {
     'categoria',
     'subcategoria',
     'formaPagamento',
+    'cartaoNome',
     'parcelaAtual',
     'totalParcelas',
     'valor',
@@ -166,39 +173,6 @@ async function createApp() {
     'recorrente',
     'conciliado',
   ];
-
-  function sanitizeDraft(parsed: Record<string, unknown>, fallbackDate: string, fallbackComp: string) {
-    const tipo = parsed.tipo === 'receita' ? 'receita' : 'despesa';
-    const validCats = tipo === 'receita' ? CATEGORIAS_RECEITA_VALIDAS : CATEGORIAS_DESPESA_VALIDAS;
-    const fallbackCat = tipo === 'receita' ? 'Outras Entradas' : 'Outros';
-    const rawCat = String(parsed.categoria || '');
-    const rawForma = String(parsed.formaPagamento || '');
-    const rawDate = String(parsed.dataCompra || '');
-    const rawComp = String(parsed.competencia || '');
-
-    return {
-      ...parsed,
-      tipo,
-      dataCompra: /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : fallbackDate,
-      competencia: /^\d{4}-\d{2}$/.test(rawComp) ? rawComp : fallbackComp,
-      estabelecimento: String(parsed.estabelecimento || '').trim(),
-      detalhe: String(parsed.detalhe || '').trim(),
-      categoria: validCats.includes(rawCat) ? rawCat : fallbackCat,
-      subcategoria: String(parsed.subcategoria || 'Diversos').trim() || 'Diversos',
-      formaPagamento: FORMAS_VALIDAS.includes(rawForma)
-        ? rawForma
-        : tipo === 'receita'
-        ? 'Pix'
-        : 'Crédito',
-      cartaoNome: String(parsed.cartaoNome || '').trim() || undefined,
-      parcelaAtual: Math.max(1, Number(parsed.parcelaAtual) || 1),
-      totalParcelas: Math.max(1, Number(parsed.totalParcelas) || 1),
-      valor: Math.abs(Number(parsed.valor) || 0),
-      valorEhTotal: typeof parsed.valorEhTotal === 'boolean' ? parsed.valorEhTotal : true,
-      recorrente: Boolean(parsed.recorrente),
-      conciliado: 'pendente',
-    };
-  }
 
   app.post('/api/ai/parse-expense', async (req, res) => {
     try {
@@ -246,10 +220,26 @@ async function createApp() {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
-      res.json({
-        draft: sanitizeDraft(parsed, today, comp),
-      });
+      const rawText = response.text;
+      let draft;
+      try {
+        const parsed = parseGeminiJsonPayload(rawText);
+        draft = normalizeParsedDraft(parsed, {
+          fallbackDate: today,
+          fallbackCompetencia: comp,
+        });
+      } catch (parseErr) {
+        console.error('[FinFluxo /api/ai/parse-expense] Resposta bruta inválida:', rawText);
+        res.status(422).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'Não foi possível interpretar a resposta da IA. Tente novamente.',
+        });
+        return;
+      }
+
+      res.json({ draft });
     } catch (error) {
       const mapped = mapGeminiError(error);
       res.status(mapped.status).json({ error: mapped.message });
@@ -343,11 +333,29 @@ async function createApp() {
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
-      const transcription = String(parsed.transcricao || '').trim();
-      const { transcricao: _omit, ...draftFields } = parsed;
+      const rawText = response.text;
+      let transcription = '';
+      let draft;
+      try {
+        const parsed = parseGeminiJsonPayload(rawText);
+        const normalized = normalizeVoiceParsedResponse(parsed, {
+          fallbackDate: today,
+          fallbackCompetencia: comp,
+        });
+        transcription = normalized.transcription;
+        draft = normalized.draft;
+      } catch (parseErr) {
+        console.error('[FinFluxo /api/ai/parse-voice] Resposta bruta inválida:', rawText);
+        res.status(422).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'Não foi possível interpretar o áudio com a IA. Tente novamente.',
+        });
+        return;
+      }
 
-      if (!transcription && (!draftFields.valor || Number(draftFields.valor) === 0)) {
+      if (!transcription && (!draft.valor || Number(draft.valor) === 0)) {
         res.status(422).json({
           error:
             'Não consegui entender a fala no áudio gravado. Tente falar mais perto do microfone.',
@@ -357,7 +365,7 @@ async function createApp() {
 
       res.json({
         transcription,
-        draft: sanitizeDraft(draftFields, today, comp),
+        draft,
       });
     } catch (error) {
       const mapped = mapGeminiError(error);
@@ -488,7 +496,21 @@ async function createApp() {
         },
       });
 
-      const result = JSON.parse((response.text ?? '{"matched":[],"onlyInStatement":[]}').trim());
+      const rawText = response.text;
+      let result;
+      try {
+        const parsed = parseGeminiJsonPayload(rawText);
+        result = normalizeReconciliationPayload(parsed);
+      } catch (parseErr) {
+        console.error('[FinFluxo /api/ai/reconcile] Resposta bruta inválida:', rawText);
+        res.status(422).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'Não foi possível interpretar a conciliação da IA. Tente novamente.',
+        });
+        return;
+      }
       res.json({ result });
     } catch (error) {
       const mapped = mapGeminiError(error);
