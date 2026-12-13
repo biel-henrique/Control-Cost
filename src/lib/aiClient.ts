@@ -400,6 +400,7 @@ export async function parseVoiceExpenseWithAI(params: {
 
 export async function reconcileStatementWithAI(params: {
   competencia: string;
+  referenceCompetencia?: string;
   pendingLancamentos: Lancamento[];
   statementLines: BankStatementLine[];
   apiKey?: string;
@@ -429,6 +430,9 @@ export async function reconcileStatementWithAI(params: {
     '/api/ai/reconcile',
     {
       competencia: params.competencia,
+      ...(params.referenceCompetencia
+        ? { referenceCompetencia: params.referenceCompetencia }
+        : {}),
       pendingLancamentos: mappedPending,
       statementLines: mappedStatement,
     },
@@ -452,8 +456,9 @@ export async function reconcileStatementWithAI(params: {
       'Você é um auditor financeiro brasileiro especialista em conciliação bancária e de fatura de cartão.',
       'Cruze as linhas do extrato (`linhasExtrato`) com os lançamentos pendentes do mês (`lancamentosPendentes`), respeitando ENTRADAS (`receita`) e SAÍDAS (`despesa`).',
       '1. Um item corresponde a um lançamento pendente quando ambos têm o mesmo `tipo`, valor igual OU diferença de arredondamento de até R$ 0,05 (Math.abs(valorExtrato - valorLancamento) <= 0.05, muito comum em parcelas), e data/competência e descrição/estabelecimento compatíveis.',
-      '2. Relação 1:1 entre linhas do extrato e lançamentos pendentes.',
-      '3. Toda linha sem correspondência vai em `onlyInStatement` com sugestões limpas.',
+      '2. Em faturas de cartão de crédito, é totalmente normal que a data da compra na fatura seja do mês anterior ao mês de vencimento (`competencia`, ex.: compra em Dezembro na fatura de Janeiro) ou de meses anteriores em compras parceladas (ex.: parcela 2/6). Concilie normalmente pela descrição, valor e parcela.',
+      '3. Relação 1:1 entre linhas do extrato e lançamentos pendentes.',
+      '4. Toda linha sem correspondência vai em `onlyInStatement` com sugestões limpas e `competencia` igual à competência informada.',
       `Categorias permitidas para despesa: ${CATEGORIAS_LIST.join(', ')}.`,
       `Categorias permitidas para receita: ${CATEGORIAS_RECEITA_LIST.join(', ')}.`,
       `Formas de pagamento permitidas: ${FORMAS_PAGAMENTO.join(', ')}.`,
@@ -462,6 +467,9 @@ export async function reconcileStatementWithAI(params: {
       {
         text: JSON.stringify({
           competencia: params.competencia,
+          ...(params.referenceCompetencia
+            ? { mesReferenciaGastos: params.referenceCompetencia }
+            : {}),
           lancamentosPendentes: mappedPending,
           linhasExtrato: mappedStatement,
         }),
@@ -559,6 +567,7 @@ const STATEMENT_EXTRACTION_RULES = [
 
 export async function extractStatementWithAI(params: {
   competencia: string;
+  invoiceCompetencia?: string;
   fileBase64?: string;
   mimeType?: string;
   fileName?: string;
@@ -575,6 +584,7 @@ export async function extractStatementWithAI(params: {
     '/api/ai/extract-statement',
     {
       competencia: params.competencia,
+      ...(params.invoiceCompetencia ? { invoiceCompetencia: params.invoiceCompetencia } : {}),
       ...(hasFile
         ? {
             fileBase64: params.fileBase64,
@@ -605,6 +615,10 @@ export async function extractStatementWithAI(params: {
   }
 
   // Static hosting fallback using user's BYOK key from Configurações
+  const invoiceNote =
+    params.invoiceCompetencia && params.invoiceCompetencia !== params.competencia
+      ? ` Fatura com vencimento em ${params.invoiceCompetencia} (gastos referentes a ${params.competencia} e parcelas de meses anteriores; mantenha a data original de compra em cada linha).`
+      : '';
   const parts: Array<Record<string, unknown>> = [];
   if (hasFile) {
     const cleanMime = String(params.mimeType || 'application/pdf')
@@ -619,11 +633,11 @@ export async function extractStatementWithAI(params: {
       },
     });
     parts.push({
-      text: `Competência de referência: ${params.competencia}. Arquivo: ${params.fileName || 'extrato'}. Extraia todas as transações reais ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+      text: `Competência de referência dos gastos: ${params.competencia}.${invoiceNote} Arquivo: ${params.fileName || 'extrato'}. Extraia todas as transações reais ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
     });
   } else {
     parts.push({
-      text: `Competência de referência: ${params.competencia}.\nTexto do extrato:\n"""\n${params.rawText!.trim().slice(0, 40000)}\n"""\nExtraia todas as transações reais ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+      text: `Competência de referência dos gastos: ${params.competencia}.${invoiceNote}\nTexto do extrato:\n"""\n${params.rawText!.trim().slice(0, 40000)}\n"""\nExtraia todas as transações reais ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
     });
   }
 

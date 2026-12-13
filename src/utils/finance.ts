@@ -101,6 +101,15 @@ export function formatCompetenciaLabel(competencia: string): string {
   return `${monthName} ${year}`;
 }
 
+export function formatCompetenciaSlash(competencia: string): string {
+  const match = /^(\d{4})-(\d{2})$/.exec(competencia);
+  if (!match) return competencia;
+  const year = Number(match[1]);
+  const monthIdx = Number(match[2]) - 1;
+  const monthName = MESES_PT[monthIdx] ?? match[2];
+  return `${monthName}/${year}`;
+}
+
 export function formatCompetenciaShort(competencia: string): string {
   const match = /^(\d{4})-(\d{2})$/.exec(competencia);
   if (!match) return competencia;
@@ -1011,7 +1020,15 @@ function dateOrCompetenciaCompatible(
 
   const stmtComp = /^\d{4}-\d{2}-\d{2}$/.test(statementDate) ? statementDate.slice(0, 7) : '';
   if (stmtComp && pending.competencia === stmtComp) return true;
-  if (pending.competencia === targetCompetencia && (!stmtComp || stmtComp === targetCompetencia)) {
+
+  const prevTargetComp = /^\d{4}-\d{2}$/.test(targetCompetencia)
+    ? addMonthsToCompetencia(targetCompetencia, -1)
+    : '';
+
+  if (
+    pending.competencia === targetCompetencia &&
+    (!stmtComp || stmtComp === targetCompetencia || (prevTargetComp && stmtComp === prevTargetComp))
+  ) {
     return true;
   }
   // Installments from earlier purchase dates appear on subsequent invoice months
@@ -1880,9 +1897,16 @@ export function filterLancamentos(
 
 export type ReconciliationDocType = 'conta' | 'cartao';
 
+export interface ReconciliationInvoiceMapping {
+  competenciaFatura: string;
+  shiftsToNextMonth: boolean;
+}
+
 export interface PendingCardOriginSummary {
   card: CreditCardConfig;
   count: number;
+  competenciaFatura: string;
+  shiftsToNextMonth: boolean;
 }
 
 export interface PendingReconciliationOriginSummary {
@@ -1890,6 +1914,41 @@ export interface PendingReconciliationOriginSummary {
   cards: PendingCardOriginSummary[];
   unassignedCreditCount: number;
   totalPending: number;
+}
+
+/**
+ * Determines which credit card invoice due month (competência / Caixa) corresponds
+ * to a given reference spending month on the Reconciliation screen:
+ * - If diaVencimento < diaFechamento -> invoice closes at the end of reference month and is due next month (+1).
+ * - If diaVencimento >= diaFechamento -> invoice closes and is due within the same month (+0).
+ * - Fallback when diaVencimento is missing: shifts to next month if diaFechamento >= 20, else same month.
+ */
+export function getReconciliationInvoiceCompetencia(
+  referenceCompetencia: string,
+  card: Partial<Pick<CreditCardConfig, 'diaFechamento' | 'diaVencimento'>> | null | undefined
+): ReconciliationInvoiceMapping {
+  if (!card) {
+    return { competenciaFatura: referenceCompetencia, shiftsToNextMonth: false };
+  }
+
+  const due = Number(card.diaVencimento);
+  const close = Number(card.diaFechamento);
+  const hasDue = Number.isFinite(due) && due >= 1 && due <= 31;
+  const hasClose = Number.isFinite(close) && close >= 1 && close <= 31;
+
+  let shiftsToNextMonth = false;
+  if (hasDue && hasClose) {
+    shiftsToNextMonth = due < close;
+  } else if (hasClose) {
+    shiftsToNextMonth = close >= 20;
+  }
+
+  return {
+    competenciaFatura: shiftsToNextMonth
+      ? addMonthsToCompetencia(referenceCompetencia, 1)
+      : referenceCompetencia,
+    shiftsToNextMonth,
+  };
 }
 
 /**
@@ -1938,24 +1997,26 @@ export function isCreditCardReconciliationItem(
 
 /**
  * Filters pending lancamentos for reconciliation scoped strictly to the selected target:
- * - 'conta': non-credit expenses + all receitas in `competencia`.
- * - 'cartao': credit expenses of the selected card whose Caixa invoice competence equals `competencia`.
+ * - 'conta': non-credit expenses + all receitas in `referenceCompetencia`.
+ * - 'cartao': credit expenses of the selected card whose Caixa invoice competence matches
+ *   the card's automatically mapped invoice month for `referenceCompetencia`.
  */
 export function filterPendingForReconciliation(
   lancamentos: Lancamento[],
-  competencia: string,
+  referenceCompetencia: string,
   options: {
     docType: ReconciliationDocType;
     cardId?: string;
     creditCards: CreditCardConfig[];
   }
 ): Lancamento[] {
-  const monthPending = lancamentos.filter(
-    (l) => l.competencia === competencia && l.conciliado === 'pendente'
-  );
-
   if (options.docType === 'conta') {
-    return monthPending.filter((l) => isAccountReconciliationItem(l));
+    return lancamentos.filter(
+      (l) =>
+        l.competencia === referenceCompetencia &&
+        l.conciliado === 'pendente' &&
+        isAccountReconciliationItem(l)
+    );
   }
 
   const targetCard =
@@ -1963,44 +2024,87 @@ export function filterPendingForReconciliation(
     getDefaultCreditCard(options.creditCards);
 
   if (!targetCard) {
-    return monthPending.filter((l) => l.tipo !== 'receita' && l.formaPagamento === 'Crédito');
+    return lancamentos.filter(
+      (l) =>
+        l.competencia === referenceCompetencia &&
+        l.conciliado === 'pendente' &&
+        l.tipo !== 'receita' &&
+        l.formaPagamento === 'Crédito'
+    );
   }
 
-  return monthPending.filter((l) =>
-    isCreditCardReconciliationItem(l, targetCard, options.creditCards)
+  const { competenciaFatura } = getReconciliationInvoiceCompetencia(
+    referenceCompetencia,
+    targetCard
+  );
+
+  return lancamentos.filter(
+    (l) =>
+      l.competencia === competenciaFatura &&
+      l.conciliado === 'pendente' &&
+      isCreditCardReconciliationItem(l, targetCard, options.creditCards)
   );
 }
 
 /**
- * Computes pending counts for the selected month separated by origin:
- * one count for Conta (Pix/Débito/Receitas) and one count per registered Credit Card.
+ * Computes pending counts for closing `referenceCompetencia` separated by origin:
+ * - Conta: pending account items in `referenceCompetencia`.
+ * - Each registered Credit Card: pending credit items in that card's automatically mapped
+ *   invoice competence (same month or next month when diaVencimento < diaFechamento).
  */
 export function computePendingReconciliationSummary(
   lancamentos: Lancamento[],
-  competencia: string,
+  referenceCompetencia: string,
   creditCards: CreditCardConfig[]
 ): PendingReconciliationOriginSummary {
-  const monthPending = lancamentos.filter(
-    (l) => l.competencia === competencia && l.conciliado === 'pendente'
-  );
-
-  const contaCount = monthPending.filter((l) => isAccountReconciliationItem(l)).length;
-  const cards: PendingCardOriginSummary[] = creditCards.map((card) => ({
-    card,
-    count: monthPending.filter((l) => isCreditCardReconciliationItem(l, card, creditCards)).length,
-  }));
-
-  const assignedCreditCount = cards.reduce((sum, entry) => sum + entry.count, 0);
-  const totalCreditPending = monthPending.filter(
-    (l) => l.tipo !== 'receita' && l.formaPagamento === 'Crédito'
+  const contaCount = lancamentos.filter(
+    (l) =>
+      l.competencia === referenceCompetencia &&
+      l.conciliado === 'pendente' &&
+      isAccountReconciliationItem(l)
   ).length;
-  const unassignedCreditCount = Math.max(0, totalCreditPending - assignedCreditCount);
+
+  const cards: PendingCardOriginSummary[] = creditCards.map((card) => {
+    const { competenciaFatura, shiftsToNextMonth } = getReconciliationInvoiceCompetencia(
+      referenceCompetencia,
+      card
+    );
+    const count = lancamentos.filter(
+      (l) =>
+        l.competencia === competenciaFatura &&
+        l.conciliado === 'pendente' &&
+        isCreditCardReconciliationItem(l, card, creditCards)
+    ).length;
+
+    return {
+      card,
+      count,
+      competenciaFatura,
+      shiftsToNextMonth,
+    };
+  });
+
+  const unassignedCreditCount =
+    creditCards.length === 0
+      ? lancamentos.filter(
+          (l) =>
+            l.competencia === referenceCompetencia &&
+            l.conciliado === 'pendente' &&
+            l.tipo !== 'receita' &&
+            l.formaPagamento === 'Crédito'
+        ).length
+      : 0;
+
+  const totalPending =
+    contaCount +
+    cards.reduce((sum, entry) => sum + entry.count, 0) +
+    unassignedCreditCount;
 
   return {
     contaCount,
     cards,
     unassignedCreditCount,
-    totalPending: monthPending.length,
+    totalPending,
   };
 }
 

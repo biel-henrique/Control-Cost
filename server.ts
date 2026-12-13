@@ -376,8 +376,9 @@ async function createApp() {
 
   app.post('/api/ai/reconcile', async (req, res) => {
     try {
-      const { competencia, pendingLancamentos, statementLines } = req.body as {
+      const { competencia, referenceCompetencia, pendingLancamentos, statementLines } = req.body as {
         competencia?: string;
+        referenceCompetencia?: string;
         pendingLancamentos?: Array<{
           id: string;
           tipo?: string;
@@ -408,6 +409,7 @@ async function createApp() {
 
       const promptPayload = JSON.stringify({
         competencia: competencia || new Date().toISOString().slice(0, 7),
+        ...(referenceCompetencia ? { mesReferenciaGastos: referenceCompetencia } : {}),
         lancamentosPendentes: pendingLancamentos || [],
         linhasExtrato: statementLines,
       });
@@ -422,8 +424,9 @@ async function createApp() {
             'Cruze as linhas do extrato (`linhasExtrato`) com os lançamentos pendentes do mês (`lancamentosPendentes`), respeitando ENTRADAS (`receita`, como Pix recebido, salário, TED recebida, estorno) e SAÍDAS (`despesa`, compras e pagamentos).',
             'Regras de conciliação:',
             '1. Um item do extrato corresponde a um lançamento pendente quando ambos têm o mesmo `tipo` (receita com receita, despesa com despesa), valor igual OU diferença de arredondamento de até R$ 0,05 (Math.abs(valorExtrato - valorLancamento) <= 0.05, comum em parcelas) e data/competência e descrição/estabelecimento compatíveis (ex.: "PIX RECEBIDO STUDIO CRIATIVO" -> "Studio Criativo", "IFD*IFOOD" -> "iFood", "CENTAURO PARC 02/03" -> "Centauro").',
-            '2. Cada lançamento pendente e cada linha do extrato só podem ser vinculados UMA única vez (relação 1:1).',
-            '3. Para toda linha do extrato que NÃO teve correspondência em `lancamentosPendentes`, inclua em `onlyInStatement` identificando corretamente `tipo` ("receita" para entradas/Pix recebido/salário/crédito em conta ou "despesa" para custos/pagamentos), com sugestões limpas de estabelecimento/origem, detalhe, categoria, subcategoria, formaPagamento e recorrente.',
+            '2. Em faturas de cartão de crédito, é totalmente normal que a data da compra na fatura seja do mês anterior ao mês de vencimento (`competencia`, ex.: compra em Dezembro na fatura de Janeiro) ou de meses anteriores em compras parceladas (ex.: parcela 2/6). Concilie normalmente pela descrição/estabelecimento, valor e parcela.',
+            '3. Cada lançamento pendente e cada linha do extrato só podem ser vinculados UMA única vez (relação 1:1).',
+            '4. Para toda linha do extrato que NÃO teve correspondência em `lancamentosPendentes`, inclua em `onlyInStatement` identificando corretamente `tipo` ("receita" para entradas/Pix recebido/salário/crédito em conta ou "despesa" para custos/pagamentos), mantendo `competencia` igual à competência informada e sugestões limpas de estabelecimento/origem, detalhe, categoria, subcategoria, formaPagamento e recorrente.',
             `Categorias permitidas para despesa: ${CATEGORIAS_DESPESA_VALIDAS.join(', ')}.`,
             `Categorias permitidas para receita: ${CATEGORIAS_RECEITA_VALIDAS.join(', ')}.`,
             `Formas de pagamento permitidas: ${FORMAS_VALIDAS.join(', ')}.`,
@@ -546,12 +549,13 @@ async function createApp() {
 
   app.post('/api/ai/extract-statement', async (req, res) => {
     try {
-      const { fileBase64, mimeType, fileName, rawText, competencia } = req.body as {
+      const { fileBase64, mimeType, fileName, rawText, competencia, invoiceCompetencia } = req.body as {
         fileBase64?: string;
         mimeType?: string;
         fileName?: string;
         rawText?: string;
         competencia?: string;
+        invoiceCompetencia?: string;
       };
 
       const hasFile = typeof fileBase64 === 'string' && fileBase64.trim().length > 0;
@@ -575,6 +579,14 @@ async function createApp() {
         competencia && /^\d{4}-\d{2}$/.test(competencia)
           ? competencia
           : new Date().toISOString().slice(0, 7);
+      const invComp =
+        invoiceCompetencia && /^\d{4}-\d{2}$/.test(invoiceCompetencia)
+          ? invoiceCompetencia
+          : '';
+      const invoiceNote =
+        invComp && invComp !== comp
+          ? ` Fatura com vencimento em ${invComp} (gastos referentes a ${comp} e parcelas de meses anteriores; preserve a data original de compra em cada linha).`
+          : '';
 
       const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
 
@@ -597,11 +609,11 @@ async function createApp() {
           },
         });
         parts.push({
-          text: `Competência de referência: ${comp}. Arquivo: ${String(fileName || 'extrato').slice(0, 120)}. Extraia todas as transações reais deste extrato/fatura ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+          text: `Competência de referência dos gastos: ${comp}.${invoiceNote} Arquivo: ${String(fileName || 'extrato').slice(0, 120)}. Extraia todas as transações reais deste extrato/fatura ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
         });
       } else {
         parts.push({
-          text: `Competência de referência: ${comp}.\nTexto copiado do extrato ou fatura:\n"""\n${rawText!.trim().slice(0, 40000)}\n"""\nExtraia todas as transações reais deste texto ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+          text: `Competência de referência dos gastos: ${comp}.${invoiceNote}\nTexto copiado do extrato ou fatura:\n"""\n${rawText!.trim().slice(0, 40000)}\n"""\nExtraia todas as transações reais deste texto ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
         });
       }
 

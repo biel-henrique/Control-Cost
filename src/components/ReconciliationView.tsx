@@ -40,9 +40,12 @@ import {
   filterPendingForReconciliation,
   formatBRL,
   formatCompetenciaLabel,
+  formatCompetenciaShort,
+  formatCompetenciaSlash,
   formatDateBR,
   formatSignedBRL,
   getDefaultCreditCard,
+  getReconciliationInvoiceCompetencia,
   hasCentsRoundingDifference,
   parseBankStatementText,
   parseOfxStatement,
@@ -190,11 +193,23 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     [lancamentos, competencia, docType, selectedCard, creditCards]
   );
 
+  const activeInvoiceMapping = useMemo(
+    () =>
+      docType === 'cartao'
+        ? getReconciliationInvoiceCompetencia(competencia, selectedCard)
+        : { competenciaFatura: competencia, shiftsToNextMonth: false },
+    [docType, competencia, selectedCard]
+  );
+
+  const activeTargetCompetencia = activeInvoiceMapping.competenciaFatura;
+
   const activeOriginLabel =
     docType === 'conta'
       ? 'Conta'
       : selectedCard
-      ? `Fatura ${selectedCard.nome}`
+      ? activeInvoiceMapping.shiftsToNextMonth
+        ? `Fatura ${selectedCard.nome} (${formatCompetenciaShort(activeTargetCompetencia)})`
+        : `Fatura ${selectedCard.nome}`
       : 'Fatura de Cartão';
 
   const handleSelectOrigin = (nextDocType: ReconciliationDocType, nextCardId?: string) => {
@@ -322,6 +337,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
       const lines = await extractStatementWithAI({
         competencia,
+        ...(docType === 'cartao' ? { invoiceCompetencia: activeTargetCompetencia } : {}),
         fileBase64: base64,
         mimeType: detected.mimeType,
         fileName: file.name,
@@ -375,6 +391,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     try {
       const lines = await extractStatementWithAI({
         competencia,
+        ...(docType === 'cartao' ? { invoiceCompetencia: activeTargetCompetencia } : {}),
         rawText: cleanText,
         apiKey: userApiKey,
       });
@@ -399,11 +416,17 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     const sampleSlug =
       docType === 'conta'
         ? `extrato_conta_${competencia}.csv`
-        : `fatura_${(selectedCard?.nome || 'cartao').toLowerCase().replace(/\s+/g, '_')}_${competencia}.csv`;
+        : `fatura_${(selectedCard?.nome || 'cartao')
+            .toLowerCase()
+            .replace(/\s+/g, '_')}_${activeTargetCompetencia}.csv`;
     const sampleCsv =
       docType === 'conta'
         ? buildSampleAccountStatementCSV(competencia)
-        : buildSampleCardInvoiceCSV(competencia, selectedCard?.nome);
+        : buildSampleCardInvoiceCSV(
+            competencia,
+            selectedCard?.nome,
+            activeInvoiceMapping.shiftsToNextMonth
+          );
 
     setUploadedMeta({
       name: sampleSlug,
@@ -449,7 +472,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
     try {
       const aiResult = await reconcileStatementWithAI({
-        competencia,
+        competencia: activeTargetCompetencia,
+        referenceCompetencia: competencia,
         pendingLancamentos: pendingForTarget,
         statementLines: linesToReconcile,
         apiKey: userApiKey,
@@ -492,7 +516,10 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             tipo,
             categoria,
             formaPagamento: forma,
-            competencia: docType === 'cartao' ? competencia : item.competencia || competencia,
+            competencia:
+              docType === 'cartao'
+                ? activeTargetCompetencia
+                : item.competencia || competencia,
             decision: 'reconheco',
             observacao: '',
             cartaoId: attachCard?.id,
@@ -667,7 +694,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             data-testid="origin-chip-conta"
             aria-pressed={docType === 'conta'}
             onClick={() => handleSelectOrigin('conta')}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+            className={`inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
               docType === 'conta'
                 ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
                 : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
@@ -690,7 +717,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             </span>
           </button>
 
-          {originSummary.cards.map(({ card, count }) => {
+          {originSummary.cards.map(({ card, count, competenciaFatura, shiftsToNextMonth }) => {
             const isSelected = docType === 'cartao' && selectedCard?.id === card.id;
             return (
               <button
@@ -699,7 +726,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 data-testid={`origin-chip-card-${card.id}`}
                 aria-pressed={isSelected}
                 onClick={() => handleSelectOrigin('cartao', card.id)}
-                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                className={`inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
                   isSelected
                     ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
                     : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
@@ -707,6 +734,20 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               >
                 <CreditCard className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
                 <span>{card.nome}</span>
+                {shiftsToNextMonth && (
+                  <>
+                    <span className="text-slate-400 dark:text-slate-500">·</span>
+                    <span
+                      className={
+                        isSelected
+                          ? 'text-teal-700 dark:text-teal-300'
+                          : 'text-slate-500 dark:text-slate-400'
+                      }
+                    >
+                      Fatura {formatCompetenciaShort(competenciaFatura)}
+                    </span>
+                  </>
+                )}
                 <span className="text-slate-400 dark:text-slate-500">·</span>
                 <span
                   className={`font-mono tabular-nums ${
@@ -784,9 +825,15 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             >
               {docType === 'conta'
                 ? 'Cruza entradas (salário, Pix recebido) e saídas à vista (Pix, débito, boletos) do mês'
-                : `Cruza exclusivamente lançamentos no crédito${
-                    selectedCard ? ` do cartão ${selectedCard.nome}` : ''
-                  } na fatura de ${formatCompetenciaLabel(competencia)}`}
+                : selectedCard
+                ? `Envie a fatura com vencimento em ${formatCompetenciaSlash(
+                    activeTargetCompetencia
+                  )} do cartão ${selectedCard.nome} (gastos referentes a ${formatCompetenciaSlash(
+                    competencia
+                  )})`
+                : `Cadastre um cartão em Configurações para conciliar a fatura referente a ${formatCompetenciaSlash(
+                    competencia
+                  )}`}
             </p>
           </div>
 
@@ -840,7 +887,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             </div>
 
             {docType === 'cartao' && (
-              <div className="flex items-center gap-2 w-full sm:w-auto">
+              <div className="flex items-center gap-2 w-full min-w-0 sm:w-auto">
                 {creditCards.length > 0 ? (
                   <>
                     <label
@@ -858,18 +905,19 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                         setResult(null);
                         setError(null);
                       }}
-                      className="flex-1 sm:flex-none sm:min-w-[180px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[40px]"
+                      className="min-w-0 flex-1 max-w-full sm:flex-none sm:min-w-[200px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[40px]"
                     >
-                      {creditCards.map((card) => {
-                        const cardPending =
-                          originSummary.cards.find((c) => c.card.id === card.id)?.count ?? 0;
-                        return (
+                      {originSummary.cards.map(
+                        ({ card, count, competenciaFatura, shiftsToNextMonth }) => (
                           <option key={card.id} value={card.id}>
-                            {card.nome} ({cardPending}{' '}
-                            {cardPending === 1 ? 'pendente' : 'pendentes'})
+                            {card.nome}
+                            {shiftsToNextMonth
+                              ? ` · Fatura ${formatCompetenciaShort(competenciaFatura)}`
+                              : ''}{' '}
+                            ({count} {count === 1 ? 'pendente' : 'pendentes'})
                           </option>
-                        );
-                      })}
+                        )
+                      )}
                     </select>
                   </>
                 ) : (
@@ -1139,15 +1187,15 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               </div>
 
               {showLinePreview && (
-                <div className="max-h-52 overflow-y-auto divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
+                <div className="max-h-52 overflow-y-auto overflow-x-hidden divide-y divide-slate-100 dark:divide-slate-800 border-t border-slate-100 dark:border-slate-800">
                   {parsedLines.map((line) => {
                     const isRec = line.tipo === 'receita';
                     return (
                       <div
                         key={line.id}
-                        className="flex items-center justify-between gap-3 py-2 text-xs"
+                        className="flex items-center justify-between gap-2 sm:gap-3 py-2 text-xs min-w-0"
                       >
-                        <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="flex items-center gap-2 min-w-0 flex-1">
                           <span className="font-mono text-slate-400 shrink-0 tabular-nums">
                             {formatDateBR(line.data)}
                           </span>
@@ -1163,7 +1211,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             </span>
                           )}
                         </div>
-                        <div className="flex items-center gap-3 shrink-0">
+                        <div className="flex items-center gap-2 sm:gap-3 shrink-0">
                           <button
                             type="button"
                             onClick={() => toggleLineTipo(line.id, line.tipo)}
@@ -1177,7 +1225,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             {isRec ? 'Entrada' : 'Saída'}
                           </button>
                           <span
-                            className={`font-mono font-semibold w-24 text-right tabular-nums ${
+                            className={`font-mono font-semibold w-20 sm:w-24 text-right tabular-nums ${
                               isRec
                                 ? 'text-emerald-700 dark:text-emerald-400'
                                 : 'text-slate-900 dark:text-white'

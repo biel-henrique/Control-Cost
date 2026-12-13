@@ -19,8 +19,10 @@ import {
   filterLancamentos,
   filterPendingForReconciliation,
   formatCompetenciaLabel,
+  formatCompetenciaSlash,
   getAvailableCompetencias,
   getLancamentoPeriodMonth,
+  getReconciliationInvoiceCompetencia,
   hasCentsRoundingDifference,
   isLancamentoIncludedInTotals,
   isWithinCentsTolerance,
@@ -996,10 +998,41 @@ test('detectStatementFileKind and extractInstallmentTag classify all supported f
   assert.equal(extractInstallmentTag('12/12 MERCADO'), undefined);
 });
 
-test('filterPendingForReconciliation and computePendingReconciliationSummary separate Conta vs Fatura de Cartão by Caixa competence', () => {
+test('getReconciliationInvoiceCompetencia maps next-month, same-month, and fallback card rules accurately', () => {
+  // diaVencimento < diaFechamento -> next month (e.g., closes 29, due 5 -> Dec 2026 maps to Jan 2027)
+  assert.deepEqual(
+    getReconciliationInvoiceCompetencia('2026-12', { diaFechamento: 29, diaVencimento: 5 }),
+    { competenciaFatura: '2027-01', shiftsToNextMonth: true }
+  );
+
+  // diaVencimento >= diaFechamento -> same month (e.g., closes 5, due 12 -> Dec 2026 stays Dec 2026)
+  assert.deepEqual(
+    getReconciliationInvoiceCompetencia('2026-12', { diaFechamento: 5, diaVencimento: 12 }),
+    { competenciaFatura: '2026-12', shiftsToNextMonth: false }
+  );
+  assert.deepEqual(
+    getReconciliationInvoiceCompetencia('2026-12', { diaFechamento: 15, diaVencimento: 15 }),
+    { competenciaFatura: '2026-12', shiftsToNextMonth: false }
+  );
+
+  // Fallback when diaVencimento is missing: diaFechamento >= 20 -> next month, < 20 -> same month
+  assert.deepEqual(
+    getReconciliationInvoiceCompetencia('2026-12', { diaFechamento: 20 }),
+    { competenciaFatura: '2027-01', shiftsToNextMonth: true }
+  );
+  assert.deepEqual(
+    getReconciliationInvoiceCompetencia('2026-12', { diaFechamento: 19 }),
+    { competenciaFatura: '2026-12', shiftsToNextMonth: false }
+  );
+
+  assert.equal(formatCompetenciaSlash('2027-01'), 'Janeiro/2027');
+  assert.equal(formatCompetenciaSlash('2026-12'), 'Dezembro/2026');
+});
+
+test('filterPendingForReconciliation and computePendingReconciliationSummary close reference month across Conta + shifted/same-month card invoices', () => {
   const cards = [
-    { id: 'c_c6', nome: 'C6 Black', diaFechamento: 25, diaVencimento: 5, padrao: true },
-    { id: 'c_xp', nome: 'XP', diaFechamento: 15, diaVencimento: 22, padrao: false },
+    { id: 'c_c6', nome: 'C6 Black', diaFechamento: 25, diaVencimento: 5, padrao: true }, // shifts 2026-12 -> 2027-01
+    { id: 'c_xp', nome: 'XP', diaFechamento: 15, diaVencimento: 22, padrao: false }, // stays 2026-12 -> 2026-12
   ];
 
   const items = [
@@ -1039,12 +1072,32 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
       conciliado: 'pendente' as const,
       criadoEm: '2026-12-10T08:00:00.000Z',
     },
-    // C6 Black purchase bought in Nov/2026 (Consumo 2026-11), due in Dec/2026 invoice (Caixa 2026-12)
+    // C6 Black purchase bought in Nov/2026 due in Dec/2026 (belongs to Nov closing, NOT Dec closing!)
     {
-      id: 'cc_c6_nov_due_dec',
+      id: 'cc_c6_due_dec',
       tipo: 'despesa' as const,
-      dataCompra: '2026-11-28',
+      dataCompra: '2026-11-18',
       competencia: '2026-12',
+      estabelecimento: 'Loja Novembro',
+      detalhe: 'Compra antiga',
+      categoria: 'Compras',
+      subcategoria: 'Marketplace',
+      formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 150,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-11-18T14:00:00.000Z',
+    },
+    // C6 Black purchase bought in Dec/2026 due in Jan/2027 (MUST appear in Dec closing under C6 Black Fatura Jan/27!)
+    {
+      id: 'cc_c6_dec_due_jan',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-12',
+      competencia: '2027-01',
       estabelecimento: 'Mercado Livre',
       detalhe: 'Teclado',
       categoria: 'Compras',
@@ -1057,27 +1110,27 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
       valor: 240,
       recorrente: false,
       conciliado: 'pendente' as const,
-      criadoEm: '2026-11-28T14:00:00.000Z',
+      criadoEm: '2026-12-12T18:00:00.000Z',
     },
-    // Legacy credit item without cartaoId/cartaoNome -> falls back to default card (C6 Black)
+    // Legacy credit installment bought in Oct/2026 (3/6) due in Jan/2027 -> falls back to default card (C6 Black)
     {
-      id: 'cc_legacy',
+      id: 'cc_legacy_inst_jan',
       tipo: 'despesa' as const,
-      dataCompra: '2026-12-02',
-      competencia: '2026-12',
-      estabelecimento: 'Spotify',
-      detalhe: 'Assinatura',
-      categoria: 'Streaming',
-      subcategoria: 'Música',
+      dataCompra: '2026-10-18',
+      competencia: '2027-01',
+      estabelecimento: 'Centauro',
+      detalhe: 'Tênis 3/6',
+      categoria: 'Compras',
+      subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito' as const,
-      parcelaAtual: 1,
-      totalParcelas: 1,
-      valor: 27.9,
-      recorrente: true,
+      parcelaAtual: 3,
+      totalParcelas: 6,
+      valor: 99.99,
+      recorrente: false,
       conciliado: 'pendente' as const,
-      criadoEm: '2026-12-02T09:00:00.000Z',
+      criadoEm: '2026-10-18T09:00:00.000Z',
     },
-    // XP purchase matched by normalized cartaoNome only (no cartaoId)
+    // XP purchase due in Dec/2026 (same-month card -> MUST appear in Dec closing!)
     {
       id: 'cc_xp_1',
       tipo: 'despesa' as const,
@@ -1096,32 +1149,12 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
       conciliado: 'pendente' as const,
       criadoEm: '2026-12-04T12:30:00.000Z',
     },
-    // C6 Black purchase bought in Dec/2026 but due in Jan/2027 (must NOT appear in Dec/2026 invoice!)
+    // Already reconciled item in Jan/2027 (must NOT count as pending)
     {
-      id: 'cc_c6_due_jan',
-      tipo: 'despesa' as const,
-      dataCompra: '2026-12-27',
-      competencia: '2027-01',
-      estabelecimento: 'Uber',
-      detalhe: 'Aeroporto',
-      categoria: 'Transporte',
-      subcategoria: 'App de Mobilidade',
-      formaPagamento: 'Crédito' as const,
-      cartaoId: 'c_c6',
-      cartaoNome: 'C6 Black',
-      parcelaAtual: 1,
-      totalParcelas: 1,
-      valor: 75,
-      recorrente: false,
-      conciliado: 'pendente' as const,
-      criadoEm: '2026-12-27T18:00:00.000Z',
-    },
-    // Already reconciled item (must NOT count as pending)
-    {
-      id: 'cc_c6_done',
+      id: 'cc_c6_done_jan',
       tipo: 'despesa' as const,
       dataCompra: '2026-12-03',
-      competencia: '2026-12',
+      competencia: '2027-01',
       estabelecimento: 'Netflix',
       detalhe: 'Plano',
       categoria: 'Streaming',
@@ -1142,14 +1175,19 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
   assert.equal(summary.totalPending, 5);
   assert.equal(summary.contaCount, 2);
   assert.deepEqual(
-    summary.cards.map((c) => ({ nome: c.card.nome, count: c.count })),
+    summary.cards.map((c) => ({
+      nome: c.card.nome,
+      count: c.count,
+      comp: c.competenciaFatura,
+      shifts: c.shiftsToNextMonth,
+    })),
     [
-      { nome: 'C6 Black', count: 2 },
-      { nome: 'XP', count: 1 },
+      { nome: 'C6 Black', count: 2, comp: '2027-01', shifts: true },
+      { nome: 'XP', count: 1, comp: '2026-12', shifts: false },
     ]
   );
 
-  // Conta filter returns ONLY Pix/Débito/Receitas, never Crédito
+  // Conta filter returns ONLY 2026-12 non-credit items
   const contaPending = filterPendingForReconciliation(items, '2026-12', {
     docType: 'conta',
     creditCards: cards,
@@ -1159,7 +1197,7 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
     ['acc_rec', 'acc_deb']
   );
 
-  // C6 Black filter returns ONLY C6 Black (including Nov purchase due in Dec Caixa + legacy fallback)
+  // C6 Black filter in 2026-12 automatically pulls 2027-01 invoice items (Dec purchase + Oct installment)
   const c6Pending = filterPendingForReconciliation(items, '2026-12', {
     docType: 'cartao',
     cardId: 'c_c6',
@@ -1167,10 +1205,10 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
   });
   assert.deepEqual(
     c6Pending.map((i) => i.id),
-    ['cc_c6_nov_due_dec', 'cc_legacy']
+    ['cc_c6_dec_due_jan', 'cc_legacy_inst_jan']
   );
 
-  // XP filter returns ONLY XP item
+  // XP filter in 2026-12 pulls 2026-12 invoice items
   const xpPending = filterPendingForReconciliation(items, '2026-12', {
     docType: 'cartao',
     cardId: 'c_xp',
@@ -1181,16 +1219,72 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary sep
     ['cc_xp_1']
   );
 
-  // Demo seed summary sanity check
+  // Cross-month invoice matching: Jan/2027 invoice with Dec/2026 purchase (even >7d drift) & Oct/2026 installment + R$0.01 rounding
+  const invoiceLines = [
+    {
+      id: 'inv_1',
+      tipo: 'despesa' as const,
+      data: '2026-12-22', // 10 days after 2026-12-12, still in 2026-12 (prevTargetComp of 2027-01)
+      descricaoExtrato: 'MERCADO LIVRE *TECLADO',
+      valor: 240.0,
+      rawLine: '22/12/2026;MERCADO LIVRE *TECLADO;-240,00',
+    },
+    {
+      id: 'inv_2',
+      tipo: 'despesa' as const,
+      data: '2026-10-18', // installment bought 3 months earlier
+      descricaoExtrato: 'CENTAURO PARC 03/06',
+      valor: 100.0, // +0.01 rounding diff vs 99.99
+      parcela: '3/6',
+      rawLine: '18/10/2026;CENTAURO PARC 03/06;-100,00',
+    },
+  ];
+  const promoted = reconcileWithCentsTolerance(
+    {
+      matched: [],
+      onlyInStatement: invoiceLines.map((line) => ({
+        statementLineId: line.id,
+        tipo: line.tipo,
+        dataCompra: line.data,
+        competencia: '2027-01',
+        descricaoExtrato: line.descricaoExtrato,
+        estabelecimento: line.descricaoExtrato,
+        detalhe: '',
+        categoria: 'Compras',
+        subcategoria: 'Diversos',
+        formaPagamento: 'Crédito' as const,
+        valor: line.valor,
+        recorrente: false,
+      })),
+    },
+    c6Pending,
+    invoiceLines,
+    '2027-01'
+  );
+  assert.equal(promoted.matched.length, 2);
+  assert.equal(promoted.onlyInStatement.length, 0);
+  assert.equal(
+    promoted.matched.find((m) => m.lancamentoId === 'cc_legacy_inst_jan')?.ajusteCentavos,
+    true
+  );
+
+  // Demo seed summary sanity check for 2026-12 reference month:
+  // Nubank (closes 25, due 2) maps to Fatura Jan/27 (2 pending: Centauro 2/3 & Mercado Livre 3/6)
+  // Itaú (closes 5, due 12) stays in Dez/26 (1 pending: Sabor Paulista)
   const demoCards = buildDemoSeedCreditCards();
   const demoItems = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
   const demoSummary = computePendingReconciliationSummary(demoItems, '2026-12', demoCards);
   assert.equal(demoSummary.contaCount, 4);
   assert.deepEqual(
-    demoSummary.cards.map((c) => ({ nome: c.card.nome, count: c.count })),
+    demoSummary.cards.map((c) => ({
+      nome: c.card.nome,
+      count: c.count,
+      comp: c.competenciaFatura,
+      shifts: c.shiftsToNextMonth,
+    })),
     [
-      { nome: 'Nubank', count: 2 },
-      { nome: 'Itaú', count: 1 },
+      { nome: 'Nubank', count: 2, comp: '2027-01', shifts: true },
+      { nome: 'Itaú', count: 1, comp: '2026-12', shifts: false },
     ]
   );
 

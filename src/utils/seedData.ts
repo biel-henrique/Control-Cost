@@ -925,10 +925,13 @@ export function buildSampleAccountStatementCSV(competencia = getCurrentCompetenc
 }
 
 export function buildSampleCardInvoiceCSV(
-  competencia = getCurrentCompetencia(),
-  cardName = ''
+  referenceCompetencia = getCurrentCompetencia(),
+  cardName = '',
+  shiftsToNextMonth = false
 ): string {
-  const [year, month] = competencia.split('-');
+  const [refYear, refMonth] = referenceCompetencia.split('-');
+  const prevComp = addMonthsToCompetencia(referenceCompetencia, -1);
+  const [prevYear, prevMonth] = prevComp.split('-');
   const norm = cardName
     .normalize('NFD')
     .replace(/[\u0300-\u036f]/g, '')
@@ -937,16 +940,25 @@ export function buildSampleCardInvoiceCSV(
   if (norm.includes('itau')) {
     return [
       'Data;Descricao;Valor',
-      `09/${month}/${year};SABOR PAULISTA REST;-38,50`,
-      `12/${month}/${year};STARBUCKS BRASIL CAFE;-26,50`,
+      `09/${refMonth}/${refYear};SABOR PAULISTA REST;-38,50`,
+      `12/${refMonth}/${refYear};STARBUCKS BRASIL CAFE;-26,50`,
+    ].join('\n');
+  }
+
+  if (shiftsToNextMonth) {
+    return [
+      'Data;Descricao;Valor',
+      `20/${prevMonth}/${prevYear};MERCADOLIVRE*PARC 03/06;-240,00`,
+      `08/${refMonth}/${refYear};CENTAURO LOJA 048 PARC 02/03;-100,00`,
+      `11/${refMonth}/${refYear};DROGASIL LOJA 221 SP;-47,80`,
     ].join('\n');
   }
 
   return [
     'Data;Descricao;Valor',
-    `05/${month}/${year};EBN*SPOTIFY BR;-27,90`,
-    `08/${month}/${year};CENTAURO LOJA 048 PARC 01/03;-100,00`,
-    `11/${month}/${year};DROGASIL LOJA 221 SP;-47,80`,
+    `05/${refMonth}/${refYear};EBN*SPOTIFY BR;-27,90`,
+    `08/${refMonth}/${refYear};CENTAURO LOJA 048 PARC 01/03;-100,00`,
+    `11/${refMonth}/${refYear};DROGASIL LOJA 221 SP;-47,80`,
   ].join('\n');
 }
 
