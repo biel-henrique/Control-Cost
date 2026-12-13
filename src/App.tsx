@@ -120,6 +120,11 @@ export default function App() {
   const [apiKeyUpdatedAt, setApiKeyUpdatedAt] = useState('');
   const [creditCards, setCreditCards] = useState<CreditCardConfig[]>([]);
   const [toast, setToast] = useState<string | null>(null);
+  const [lastSavedNotice, setLastSavedNotice] = useState<{
+    estabelecimento: string;
+    competencia: string;
+    count: number;
+  } | null>(null);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     if (typeof window === 'undefined') return 'light';
@@ -292,15 +297,34 @@ export default function App() {
   };
 
   const handleSaveEntries = async (entries: Omit<Lancamento, 'id'>[]) => {
+    if (!entries || entries.length === 0) return;
+
     if (firebaseUser) {
       await addLancamentosBatch(firebaseUser.uid, entries);
     } else {
+      const baseTs = Date.now();
       const withIds: Lancamento[] = entries.map((e, i) => ({
         ...e,
-        id: `demo_${Date.now()}_${i}`,
+        id: `demo_${baseTs}_${i}_${Math.random().toString(36).slice(2, 6)}`,
       }));
-      persistDemoList([...withIds, ...lancamentos]);
+      setLancamentos((prev) => {
+        const next = [...withIds, ...prev];
+        try {
+          localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
     }
+
+    const first = entries[0];
+    setLastSavedNotice({
+      estabelecimento: first.estabelecimento,
+      competencia: first.competencia,
+      count: entries.length,
+    });
+
     showToast(
       entries.length > 1
         ? `${entries.length} parcelas registradas com sucesso.`
@@ -597,7 +621,12 @@ export default function App() {
                   userApiKey={savedApiKey}
                   creditCards={creditCards}
                   onSaveEntries={handleSaveEntries}
-                  onNavigateList={() => setActiveTab('lancamentos')}
+                  onNavigateList={(targetComp?: string) => {
+                    if (targetComp && /^\d{4}-\d{2}$/.test(targetComp)) {
+                      setCompetencia(targetComp);
+                    }
+                    setActiveTab('lancamentos');
+                  }}
                   onNavigateSettings={() => setActiveTab('configuracoes')}
                 />
               )}
@@ -606,6 +635,8 @@ export default function App() {
                   lancamentos={lancamentos}
                   competencia={competencia}
                   creditCards={creditCards}
+                  lastSavedNotice={lastSavedNotice}
+                  onDismissLastSavedNotice={() => setLastSavedNotice(null)}
                   onChangeCompetencia={setCompetencia}
                   onUpdate={handleUpdateLancamento}
                   onDelete={handleDeleteLancamento}

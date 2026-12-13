@@ -133,6 +133,7 @@ export function unwrapGeminiDraftRecords(payload: unknown, depth = 0): Record<st
   const hasDirectFields =
     'tipo' in payload ||
     'valor' in payload ||
+    'valorTotal' in payload ||
     'estabelecimento' in payload ||
     'descricao' in payload ||
     'detalhe' in payload ||
@@ -282,7 +283,7 @@ export function normalizeParsedDraft(
       ? Math.min(totalParcelas, Math.floor(rawParcelaAtual))
       : 1;
 
-  const valor = normalizeNumericValor(rec.valor ?? rec.amount);
+  const valor = normalizeNumericValor(rec.valor ?? rec.valorTotal ?? rec.amount ?? rec.value);
   const valorEhTotal = typeof rec.valorEhTotal === 'boolean' ? rec.valorEhTotal : true;
   const recorrente = Boolean(rec.recorrente);
 

@@ -39,6 +39,12 @@ interface LancamentosListViewProps {
   lancamentos: Lancamento[];
   competencia: string;
   creditCards?: CreditCardConfig[];
+  lastSavedNotice?: {
+    estabelecimento: string;
+    competencia: string;
+    count: number;
+  } | null;
+  onDismissLastSavedNotice?: () => void;
   onChangeCompetencia: (comp: string) => void;
   onUpdate: (id: string, patch: Partial<Omit<Lancamento, 'id'>>) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -70,6 +76,8 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
   lancamentos,
   competencia,
   creditCards = [],
+  lastSavedNotice = null,
+  onDismissLastSavedNotice,
   onChangeCompetencia,
   onUpdate,
   onDelete,
@@ -237,6 +245,56 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
           )}
         </div>
       </div>
+
+      {scope === 'mes' && lastSavedNotice && lastSavedNotice.competencia !== competencia && (
+        <div
+          role="status"
+          data-testid="list-saved-other-month-banner"
+          className="rounded-2xl border border-teal-200 dark:border-teal-900 bg-teal-50/90 dark:bg-teal-950/40 px-4 py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs text-teal-900 dark:text-teal-200"
+        >
+          <p className="leading-relaxed">
+            Seu último lançamento{' '}
+            <strong className="font-semibold">"{lastSavedNotice.estabelecimento}"</strong> foi salvo na
+            fatura de{' '}
+            <strong className="font-semibold">
+              {formatCompetenciaLabel(lastSavedNotice.competencia)}
+            </strong>
+            .
+          </p>
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                onChangeCompetencia(lastSavedNotice.competencia);
+                onDismissLastSavedNotice?.();
+              }}
+              className="rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 transition-colors whitespace-nowrap min-h-[34px]"
+            >
+              Ver {formatCompetenciaLabel(lastSavedNotice.competencia)}
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setScope('todos');
+                onDismissLastSavedNotice?.();
+              }}
+              className="rounded-lg border border-teal-300 dark:border-teal-800 px-2.5 py-1.5 text-xs font-medium text-teal-800 dark:text-teal-200 hover:bg-teal-100/70 dark:hover:bg-teal-900/40 transition-colors whitespace-nowrap min-h-[34px]"
+            >
+              Ver todos
+            </button>
+            {onDismissLastSavedNotice && (
+              <button
+                type="button"
+                onClick={onDismissLastSavedNotice}
+                aria-label="Dispensar aviso"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-teal-700 dark:text-teal-300 hover:bg-teal-100/70 dark:hover:bg-teal-900/40"
+              >
+                <X className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            )}
+          </div>
+        </div>
+      )}
 
       {/* Filter Bar */}
       <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">

@@ -50,7 +50,7 @@ interface QuickChatEntryViewProps {
   userApiKey: string;
   creditCards: CreditCardConfig[];
   onSaveEntries: (entries: Omit<Lancamento, 'id'>[]) => Promise<void>;
-  onNavigateList: () => void;
+  onNavigateList: (targetCompetencia?: string) => void;
   onNavigateSettings: () => void;
 }
 
@@ -60,6 +60,8 @@ interface ChatMessage {
   text: string;
   isVoice?: boolean;
   durationLabel?: string;
+  savedCompetencia?: string;
+  hasPendingDraft?: boolean;
 }
 
 const MAX_RECORDING_SECONDS = 120;
@@ -126,6 +128,10 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
   const recordingSecondsRef = useRef(0);
   const selectedMimeRef = useRef('');
   const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+  const previewSectionRef = useRef<HTMLElement | null>(null);
+  const processRecordedAudioRef = useRef<
+    (chunks: Blob[], rawMime: string, durationSecs: number) => Promise<void>
+  >(async () => {});
 
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
@@ -239,13 +245,19 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
           ? ` no cartão ${billed.cartaoNome} (fatura de ${formatCompetenciaLabel(billed.competencia)})`
           : '';
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => (m.hasPendingDraft ? { ...m, hasPendingDraft: false } : m)),
         {
           id: `a_${Date.now()}`,
           role: 'assistant',
-          text: `Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Revise a prévia abaixo e confirme para salvar.`,
+          text: `Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Confirme abaixo para salvar na lista.`,
+          hasPendingDraft: true,
         },
       ]);
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setTimeout(() => {
+          previewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Erro ao analisar com Gemini.';
       setMessages((prev) => [
@@ -306,7 +318,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
       const spokenText = transcription || 'Áudio transcrito com sucesso';
 
       setMessages((prev) => [
-        ...prev,
+        ...prev.map((m) => (m.hasPendingDraft ? { ...m, hasPendingDraft: false } : m)),
         {
           id: `u_voice_${Date.now()}`,
           role: 'user',
@@ -317,9 +329,15 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         {
           id: `a_voice_${Date.now()}`,
           role: 'assistant',
-          text: `Entendi pela sua fala: "${spokenText}". Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Revise a prévia abaixo e confirme para salvar.`,
+          text: `Entendi pela sua fala: "${spokenText}". Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Confirme abaixo para salvar na lista.`,
+          hasPendingDraft: true,
         },
       ]);
+      if (typeof window !== 'undefined' && window.innerWidth < 1024) {
+        setTimeout(() => {
+          previewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 120);
+      }
     } catch (err) {
       const msg =
         err instanceof Error
@@ -334,6 +352,8 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
       setAnalyzingSource(null);
     }
   };
+
+  processRecordedAudioRef.current = processRecordedAudio;
 
   const stopRecording = (discard = false) => {
     discardRecordingRef.current = discard;
@@ -429,11 +449,15 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         recordingSecondsRef.current = 0;
 
         if (!shouldDiscard) {
-          void processRecordedAudio(chunks, mime, duration);
+          void processRecordedAudioRef.current(chunks, mime, duration);
         }
       };
 
-      recorder.start();
+      try {
+        recorder.start(250);
+      } catch {
+        recorder.start();
+      }
       setIsRecording(true);
       setRecordingSeconds(0);
 
@@ -474,6 +498,17 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
     const errors = validateExpenseDraft(target);
     if (errors.length > 0) {
       setFormErrors(errors);
+      if (mode === 'chat') {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `e_val_${Date.now()}`,
+            role: 'error',
+            text: `Ajuste a prévia antes de salvar: ${errors.join(' ')}`,
+          },
+        ]);
+      }
+      previewSectionRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
       return;
     }
 
@@ -484,18 +519,21 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         treatValorAsTotal: target.valorEhTotal ?? target.totalParcelas > 1,
       });
       await onSaveEntries(entries);
+      const savedComp = entries[0]?.competencia || target.competencia;
+      const compLabel = formatCompetenciaLabel(savedComp);
 
       if (mode === 'chat') {
         setDraft(null);
         setMessages((prev) => [
-          ...prev,
+          ...prev.map((m) => (m.hasPendingDraft ? { ...m, hasPendingDraft: false } : m)),
           {
             id: `saved_${Date.now()}`,
             role: 'assistant',
             text:
               entries.length > 1
-                ? `${entries.length} parcelas de "${target.estabelecimento}" salvas com sucesso para os próximos meses.`
-                : `Lançamento "${target.estabelecimento}" (${formatBRL(entries[0].valor)}) salvo com sucesso.`,
+                ? `${entries.length} parcelas de "${target.estabelecimento}" salvas com sucesso a partir de ${compLabel}.`
+                : `Lançamento "${target.estabelecimento}" (${formatBRL(entries[0].valor)}) salvo com sucesso em ${compLabel}.`,
+            savedCompetencia: savedComp,
           },
         ]);
       } else {
@@ -508,15 +546,21 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             role: 'assistant',
             text:
               entries.length > 1
-                ? `${entries.length} parcelas de "${target.estabelecimento}" salvas com sucesso.`
-                : `Lançamento "${target.estabelecimento}" salvo com sucesso.`,
+                ? `${entries.length} parcelas de "${target.estabelecimento}" salvas com sucesso a partir de ${compLabel}.`
+                : `Lançamento "${target.estabelecimento}" salvo com sucesso em ${compLabel}.`,
+            savedCompetencia: savedComp,
           },
         ]);
         setMode('chat');
       }
     } catch (err) {
+      console.error('[FinFluxo] Erro ao salvar lançamento:', err);
       const msg = err instanceof Error ? err.message : 'Erro ao salvar lançamento.';
       setFormErrors([msg]);
+      setMessages((prev) => [
+        ...prev,
+        { id: `e_save_${Date.now()}`, role: 'error', text: msg },
+      ]);
     } finally {
       setSaving(false);
     }
@@ -625,6 +669,46 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
                       </div>
                     )}
                     <p>{m.isVoice ? `“${m.text}”` : m.text}</p>
+                    {m.hasPendingDraft && draft && (
+                      <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          disabled={saving}
+                          onClick={handleConfirmSave}
+                          data-testid="chat-inline-confirm-btn"
+                          className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 transition-colors min-h-[34px]"
+                        >
+                          {saving ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                          ) : (
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                          )}
+                          <span>Confirmar e Salvar</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            previewSectionRef.current?.scrollIntoView({
+                              behavior: 'smooth',
+                              block: 'start',
+                            })
+                          }
+                          className="text-xs font-medium text-teal-700 dark:text-teal-300 hover:underline px-1 py-1"
+                        >
+                          Editar prévia
+                        </button>
+                      </div>
+                    )}
+                    {m.savedCompetencia && (
+                      <button
+                        type="button"
+                        onClick={() => onNavigateList(m.savedCompetencia)}
+                        data-testid="chat-view-saved-in-list-btn"
+                        className="mt-2 inline-flex items-center gap-1 text-xs font-semibold text-teal-700 dark:text-teal-300 hover:underline"
+                      >
+                        Ver na Lista ({formatCompetenciaShort(m.savedCompetencia)})
+                      </button>
+                    )}
                     {m.role === 'error' && m.text.includes('Configurações') && (
                       <button
                         type="button"
@@ -743,7 +827,10 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
           </section>
 
           {/* Structured Preview Confirmation Column */}
-          <section className="lg:col-span-6 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6">
+          <section
+            ref={previewSectionRef}
+            className="lg:col-span-6 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6"
+          >
             {!draft ? (
               <div className="py-10 text-center space-y-2">
                 <p className="font-display text-base font-semibold text-slate-900 dark:text-white">
@@ -755,7 +842,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
                 <div className="pt-3">
                   <button
                     type="button"
-                    onClick={onNavigateList}
+                    onClick={() => onNavigateList()}
                     className="text-xs font-medium text-teal-700 dark:text-teal-400 hover:underline"
                   >
                     Ver lista completa de lançamentos
@@ -1058,7 +1145,7 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
           </p>
           {isCreditExpense && selectedCard && (
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-              Fecha {String(selectedCard.diaFechamento).padStart(2, '0')} · Vence{' '}
+              Vira {String(selectedCard.diaFechamento).padStart(2, '0')} · Vence{' '}
               {String(selectedCard.diaVencimento).padStart(2, '0')}
             </p>
           )}
@@ -1263,7 +1350,7 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
               {creditCards.map((c) => (
                 <option key={c.id} value={c.id}>
                   {c.nome}
-                  {c.padrao ? ' (Padrão)' : ''} · Fecha {String(c.diaFechamento).padStart(2, '0')} / Vence{' '}
+                  {c.padrao ? ' (Padrão)' : ''} · Vira {String(c.diaFechamento).padStart(2, '0')} / Vence{' '}
                   {String(c.diaVencimento).padStart(2, '0')}
                 </option>
               ))}
