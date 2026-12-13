@@ -1,0 +1,886 @@
+import React, { useMemo, useState } from 'react';
+import {
+  AlertCircle,
+  ArrowDownLeft,
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Pencil,
+  Plus,
+  Search,
+  Trash2,
+  X,
+} from 'lucide-react';
+import {
+  ALL_CATEGORIAS_LIST,
+  FORMAS_PAGAMENTO,
+  getCategoriesForTipo,
+  getSubcategoriesFor,
+  type ConciliacaoStatus,
+  type FormaPagamento,
+  type Lancamento,
+  type TipoLancamento,
+} from '../types/finance';
+import {
+  addMonthsToCompetencia,
+  computeStatementBalance,
+  filterLancamentos,
+  formatBRL,
+  formatCompetenciaLabel,
+  formatDateBR,
+  formatSignedBRL,
+  validateExpenseDraft,
+} from '../utils/finance';
+
+interface LancamentosListViewProps {
+  lancamentos: Lancamento[];
+  competencia: string;
+  onChangeCompetencia: (comp: string) => void;
+  onUpdate: (id: string, patch: Partial<Omit<Lancamento, 'id'>>) => Promise<void>;
+  onDelete: (id: string) => Promise<void>;
+  onNavigateQuickAdd: () => void;
+}
+
+const STATUS_META: Record<
+  ConciliacaoStatus,
+  { label: string; colorClass: string; Icon: React.FC<{ className?: string }> }
+> = {
+  conciliado: {
+    label: 'Conciliado',
+    colorClass: 'text-emerald-700 dark:text-emerald-400',
+    Icon: CheckCircle2,
+  },
+  pendente: {
+    label: 'Pendente',
+    colorClass: 'text-amber-700 dark:text-amber-400',
+    Icon: Clock,
+  },
+  so_extrato: {
+    label: 'Só extrato',
+    colorClass: 'text-rose-700 dark:text-rose-400',
+    Icon: AlertCircle,
+  },
+};
+
+export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
+  lancamentos,
+  competencia,
+  onChangeCompetencia,
+  onUpdate,
+  onDelete,
+  onNavigateQuickAdd,
+}) => {
+  const [scope, setScope] = useState<'mes' | 'todos'>('mes');
+  const [tipoFilter, setTipoFilter] = useState<TipoLancamento | 'todos'>('todos');
+  const [search, setSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<ConciliacaoStatus | 'todos'>('todos');
+  const [categoryFilter, setCategoryFilter] = useState<string>('todas');
+
+  const [editingItem, setEditingItem] = useState<Lancamento | null>(null);
+  const [editErrors, setEditErrors] = useState<string[]>([]);
+  const [savingEdit, setSavingEdit] = useState(false);
+
+  const [deletingItem, setDeletingItem] = useState<Lancamento | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
+
+  const filtered = useMemo(
+    () =>
+      filterLancamentos(lancamentos, {
+        competencia: scope === 'mes' ? competencia : 'todos',
+        tipo: tipoFilter,
+        search,
+        status: statusFilter,
+        categoria: categoryFilter,
+      }),
+    [lancamentos, scope, competencia, tipoFilter, search, statusFilter, categoryFilter]
+  );
+
+  const filteredBalance = useMemo(
+    () =>
+      computeStatementBalance(
+        filtered.map((item) => ({
+          tipo: item.tipo === 'receita' ? 'receita' : 'despesa',
+          valor: item.valor,
+        }))
+      ),
+    [filtered]
+  );
+
+  const filterCategoryOptions =
+    tipoFilter === 'todos' ? ALL_CATEGORIAS_LIST : getCategoriesForTipo(tipoFilter);
+
+  const handleSaveEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingItem) return;
+
+    const errors = validateExpenseDraft(editingItem);
+    if (errors.length > 0) {
+      setEditErrors(errors);
+      return;
+    }
+
+    setSavingEdit(true);
+    try {
+      const { id, ...rest } = editingItem;
+      await onUpdate(id, rest);
+      setEditingItem(null);
+      setEditErrors([]);
+    } catch (err) {
+      setEditErrors([err instanceof Error ? err.message : 'Erro ao atualizar lançamento.']);
+    } finally {
+      setSavingEdit(false);
+    }
+  };
+
+  const handleConfirmDelete = async () => {
+    if (!deletingItem) return;
+    setDeletingBusy(true);
+    try {
+      await onDelete(deletingItem.id);
+      setDeletingItem(null);
+    } finally {
+      setDeletingBusy(false);
+    }
+  };
+
+  return (
+    <div className="space-y-5">
+      {/* Header & Month Scope */}
+      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+        <div>
+          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+            Lançamentos
+          </h1>
+          <p className="mt-0.5 text-xs sm:text-sm text-slate-500 dark:text-slate-400 tabular-nums flex flex-wrap items-center gap-x-2 gap-y-0.5">
+            <span>
+              {filtered.length} {filtered.length === 1 ? 'registro' : 'registros'}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="text-emerald-700 dark:text-emerald-400 font-mono font-medium">
+              Recebido +{formatBRL(filteredBalance.totalEntradas)}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span className="font-mono font-medium text-slate-800 dark:text-slate-200">
+              Custos {formatBRL(filteredBalance.totalSaidas)}
+            </span>
+            <span aria-hidden="true">·</span>
+            <span
+              data-testid="list-balanco-summary"
+              className={`font-mono font-semibold ${
+                filteredBalance.balanco >= 0
+                  ? 'text-teal-700 dark:text-teal-400'
+                  : 'text-rose-700 dark:text-rose-400'
+              }`}
+            >
+              Balanço {formatSignedBRL(filteredBalance.balanco)}
+            </span>
+          </p>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2.5">
+          <div
+            role="group"
+            aria-label="Período exibido"
+            className="inline-flex items-center rounded-xl bg-slate-200/70 dark:bg-slate-800 p-1"
+          >
+            <button
+              type="button"
+              onClick={() => setScope('mes')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                scope === 'mes'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Por mês
+            </button>
+            <button
+              type="button"
+              onClick={() => setScope('todos')}
+              className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap ${
+                scope === 'todos'
+                  ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                  : 'text-slate-600 dark:text-slate-400'
+              }`}
+            >
+              Todos
+            </button>
+          </div>
+
+          {scope === 'mes' && (
+            <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1">
+              <button
+                type="button"
+                onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, -1))}
+                aria-label="Mês anterior"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <ChevronLeft className="h-4 w-4" />
+              </button>
+              <span className="min-w-[126px] px-2 text-center text-xs font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+                {formatCompetenciaLabel(competencia)}
+              </span>
+              <button
+                type="button"
+                onClick={() => onChangeCompetencia(addMonthsToCompetencia(competencia, 1))}
+                aria-label="Próximo mês"
+                className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <ChevronRight className="h-4 w-4" />
+              </button>
+            </div>
+          )}
+        </div>
+      </div>
+
+      {/* Filter Bar */}
+      <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 space-y-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Filtrar por tipo de lançamento"
+            className="inline-flex items-center rounded-xl bg-slate-100 dark:bg-slate-800 p-1"
+          >
+            {(['todos', 'despesa', 'receita'] as const).map((t) => (
+              <button
+                key={t}
+                type="button"
+                onClick={() => {
+                  setTipoFilter(t);
+                  setCategoryFilter('todas');
+                }}
+                className={`rounded-lg px-3 py-1.5 text-xs font-semibold transition-colors whitespace-nowrap min-h-[34px] ${
+                  tipoFilter === t
+                    ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                {t === 'todos' ? 'Todos' : t === 'despesa' ? 'Despesas' : 'Recebimentos'}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
+          <div className="md:col-span-6 relative">
+            <Search
+              className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
+              aria-hidden="true"
+            />
+            <label htmlFor="lancamentos-search" className="sr-only">
+              Buscar lançamentos
+            </label>
+            <input
+              id="lancamentos-search"
+              type="search"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Buscar estabelecimento, origem, detalhe ou extrato..."
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-10 pr-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[42px]"
+            />
+          </div>
+
+          <div className="md:col-span-3">
+            <label htmlFor="lancamentos-categoria-filter" className="sr-only">
+              Filtrar por categoria
+            </label>
+            <select
+              id="lancamentos-categoria-filter"
+              value={categoryFilter}
+              onChange={(e) => setCategoryFilter(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+            >
+              <option value="todas">Todas as categorias</option>
+              {filterCategoryOptions.map((cat) => (
+                <option key={cat} value={cat}>
+                  {cat}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div className="md:col-span-3">
+            <label htmlFor="lancamentos-status-filter" className="sr-only">
+              Filtrar por conciliação
+            </label>
+            <select
+              id="lancamentos-status-filter"
+              value={statusFilter}
+              onChange={(e) => setStatusFilter(e.target.value as ConciliacaoStatus | 'todos')}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+            >
+              <option value="todos">Todos os status</option>
+              <option value="pendente">Pendentes</option>
+              <option value="conciliado">Conciliados</option>
+              <option value="so_extrato">Só no extrato</option>
+            </select>
+          </div>
+        </div>
+      </section>
+
+      {/* Empty State */}
+      {filtered.length === 0 ? (
+        <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-10 text-center">
+          <p className="font-display text-base font-semibold text-slate-900 dark:text-white">
+            Nenhum lançamento encontrado
+          </p>
+          <p className="mt-1 text-sm text-slate-500 dark:text-slate-400">
+            Ajuste os filtros ou registre um novo gasto pelo chat com IA.
+          </p>
+          <button
+            type="button"
+            onClick={onNavigateQuickAdd}
+            className="mt-4 inline-flex items-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-medium text-white hover:bg-teal-800 transition-colors min-h-[44px]"
+          >
+            <Plus className="h-4 w-4" aria-hidden="true" />
+            <span>Novo lançamento</span>
+          </button>
+        </section>
+      ) : (
+        <>
+          {/* Desktop Table */}
+          <div className="hidden md:block rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 overflow-hidden">
+            <div className="overflow-x-auto">
+              <table className="w-full text-left border-collapse">
+                <thead>
+                  <tr className="border-b border-slate-200/80 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400">
+                    <th className="py-3.5 pl-5 pr-3">Data</th>
+                    <th className="py-3.5 px-3">Estabelecimento / Detalhe</th>
+                    <th className="py-3.5 px-3">Categoria</th>
+                    <th className="py-3.5 px-3">Pagamento</th>
+                    <th className="py-3.5 px-3">Status</th>
+                    <th className="py-3.5 px-3 text-right">Valor</th>
+                    <th className="py-3.5 pl-3 pr-5 text-right">Ações</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100 dark:divide-slate-800/80 text-sm">
+                  {filtered.map((item) => {
+                    const st = STATUS_META[item.conciliado] || STATUS_META.pendente;
+                    const StatusIcon = st.Icon;
+                    const isReceita = item.tipo === 'receita';
+                    return (
+                      <tr
+                        key={item.id}
+                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                      >
+                        <td className="py-3.5 pl-5 pr-3 font-mono text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
+                          <div>{formatDateBR(item.dataCompra)}</div>
+                          {scope === 'todos' && (
+                            <div className="text-[11px] text-slate-400">{item.competencia}</div>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-3 max-w-[260px]">
+                          <div className="flex items-center gap-1.5 min-w-0">
+                            {isReceita && (
+                              <ArrowDownLeft
+                                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400 shrink-0"
+                                aria-hidden="true"
+                              />
+                            )}
+                            <p className="font-medium text-slate-900 dark:text-white truncate">
+                              {item.estabelecimento}
+                            </p>
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                            {isReceita ? 'Entrada · ' : ''}
+                            {item.detalhe || 'Sem detalhe'}
+                            {item.descricaoExtrato ? ` · Extrato: ${item.descricaoExtrato}` : ''}
+                          </p>
+                        </td>
+                        <td className="py-3.5 px-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                          <span className="font-medium text-slate-800 dark:text-slate-200">
+                            {item.categoria}
+                          </span>
+                          <span className="mx-1 text-slate-400" aria-hidden="true">
+                            ·
+                          </span>
+                          <span>{item.subcategoria}</span>
+                        </td>
+                        <td className="py-3.5 px-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums">
+                          <span>{item.formaPagamento}</span>
+                          {item.totalParcelas > 1 && (
+                            <>
+                              <span className="mx-1 text-slate-400" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="font-mono">
+                                {item.parcelaAtual}/{item.totalParcelas}
+                              </span>
+                            </>
+                          )}
+                          {item.recorrente && (
+                            <>
+                              <span className="mx-1 text-slate-400" aria-hidden="true">
+                                ·
+                              </span>
+                              <span>Recorrente</span>
+                            </>
+                          )}
+                        </td>
+                        <td className="py-3.5 px-3 whitespace-nowrap">
+                          <span
+                            className={`inline-flex items-center gap-1.5 text-xs font-medium ${st.colorClass}`}
+                          >
+                            <StatusIcon className="h-3.5 w-3.5 shrink-0" />
+                            <span>{st.label}</span>
+                          </span>
+                        </td>
+                        <td
+                          className={`py-3.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
+                            isReceita
+                              ? 'text-emerald-700 dark:text-emerald-400'
+                              : 'text-slate-900 dark:text-white'
+                          }`}
+                        >
+                          {isReceita ? `+${formatBRL(item.valor)}` : formatBRL(item.valor)}
+                        </td>
+                        <td className="py-3.5 pl-3 pr-5 text-right whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingItem({ ...item });
+                                setEditErrors([]);
+                              }}
+                              aria-label={`Editar '${item.estabelecimento}'`}
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 hover:text-slate-900 dark:hover:text-white transition-colors"
+                            >
+                              <Pencil className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setDeletingItem(item)}
+                              aria-label={`Excluir '${item.estabelecimento}'`}
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 hover:text-rose-700 dark:hover:text-rose-400 transition-colors"
+                            >
+                              <Trash2 className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          {/* Mobile Touch-First List Rows */}
+          <div className="md:hidden rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 divide-y divide-slate-100 dark:divide-slate-800 overflow-hidden">
+            {filtered.map((item) => {
+              const st = STATUS_META[item.conciliado] || STATUS_META.pendente;
+              const StatusIcon = st.Icon;
+              const isReceita = item.tipo === 'receita';
+              return (
+                <article key={item.id} className="p-4 space-y-2">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="min-w-0">
+                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {item.estabelecimento}
+                      </h3>
+                      <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
+                        {isReceita ? 'Entrada · ' : ''}
+                        {item.detalhe || item.subcategoria}
+                      </p>
+                    </div>
+                    <span
+                      className={`font-mono text-sm font-semibold tabular-nums shrink-0 ${
+                        isReceita
+                          ? 'text-emerald-700 dark:text-emerald-400'
+                          : 'text-slate-900 dark:text-white'
+                      }`}
+                    >
+                      {isReceita ? `+${formatBRL(item.valor)}` : formatBRL(item.valor)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="truncate">
+                      <span>{formatDateBR(item.dataCompra)}</span>
+                      <span className="mx-1" aria-hidden="true">·</span>
+                      <span>{item.categoria}</span>
+                      <span className="mx-1" aria-hidden="true">·</span>
+                      <span>{item.formaPagamento}</span>
+                      {item.totalParcelas > 1 && (
+                        <>
+                          <span className="mx-1" aria-hidden="true">·</span>
+                          <span className="font-mono">
+                            {item.parcelaAtual}/{item.totalParcelas}
+                          </span>
+                        </>
+                      )}
+                    </div>
+
+                    <span className={`inline-flex items-center gap-1 shrink-0 font-medium ${st.colorClass}`}>
+                      <StatusIcon className="h-3.5 w-3.5" />
+                      <span>{st.label}</span>
+                    </span>
+                  </div>
+
+                  {item.descricaoExtrato && (
+                    <p className="text-[11px] font-mono text-slate-400 truncate">
+                      Extrato: {item.descricaoExtrato}
+                    </p>
+                  )}
+
+                  <div className="flex items-center justify-end gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditingItem({ ...item });
+                        setEditErrors([]);
+                      }}
+                      aria-label={`Editar '${item.estabelecimento}'`}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 min-h-[38px]"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Editar</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setDeletingItem(item)}
+                      aria-label={`Excluir '${item.estabelecimento}'`}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-rose-200 dark:border-rose-900/60 px-3 py-1.5 text-xs font-medium text-rose-700 dark:text-rose-300 min-h-[38px]"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      <span>Excluir</span>
+                    </button>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </>
+      )}
+
+      {/* Edit Modal */}
+      {editingItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="edit-lancamento-title"
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-slate-950/60 p-0 sm:p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-lg rounded-t-3xl sm:rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 max-h-[90vh] overflow-y-auto shadow-xl">
+            <div className="flex items-center justify-between gap-4 pb-3 border-b border-slate-100 dark:border-slate-800">
+              <h2 id="edit-lancamento-title" className="font-display text-lg font-bold text-slate-900 dark:text-white">
+                Editar lançamento
+              </h2>
+              <button
+                type="button"
+                onClick={() => setEditingItem(null)}
+                aria-label="Fechar edição"
+                className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {editErrors.length > 0 && (
+              <div
+                role="alert"
+                className="mt-4 rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-1"
+              >
+                {editErrors.map((err) => (
+                  <p key={err}>{err}</p>
+                ))}
+              </div>
+            )}
+
+            <form onSubmit={handleSaveEdit} className="mt-4 space-y-3.5">
+              <div
+                role="group"
+                aria-label="Tipo de lançamento"
+                className="grid grid-cols-2 gap-1 rounded-xl bg-slate-100 dark:bg-slate-800 p-1"
+              >
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (editingItem.tipo === 'despesa') return;
+                    const cats = getCategoriesForTipo('despesa');
+                    setEditingItem({
+                      ...editingItem,
+                      tipo: 'despesa',
+                      categoria: cats[0],
+                      subcategoria: getSubcategoriesFor('despesa', cats[0])[0] || 'Diversos',
+                    });
+                  }}
+                  className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
+                    editingItem.tipo !== 'receita'
+                      ? 'bg-white dark:bg-slate-900 text-slate-900 dark:text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Despesa (Custo)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    if (editingItem.tipo === 'receita') return;
+                    const firstCat = 'Pix Recebido';
+                    setEditingItem({
+                      ...editingItem,
+                      tipo: 'receita',
+                      categoria: firstCat,
+                      subcategoria: getSubcategoriesFor('receita', firstCat)[0] || 'Diversos',
+                    });
+                  }}
+                  className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
+                    editingItem.tipo === 'receita'
+                      ? 'bg-emerald-700 text-white shadow-xs'
+                      : 'text-slate-600 dark:text-slate-400'
+                  }`}
+                >
+                  Recebimento (Entrada)
+                </button>
+              </div>
+
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
+                <div>
+                  <label htmlFor="edit-estabelecimento" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    {editingItem.tipo === 'receita' ? 'Origem / Pagador' : 'Estabelecimento'}
+                  </label>
+                  <input
+                    id="edit-estabelecimento"
+                    type="text"
+                    value={editingItem.estabelecimento}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, estabelecimento: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-valor" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Valor (R$)
+                  </label>
+                  <input
+                    id="edit-valor"
+                    type="number"
+                    step="0.01"
+                    min="0"
+                    value={editingItem.valor}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, valor: Number(e.target.value) })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm min-h-[42px]"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="edit-detalhe" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Detalhe
+                  </label>
+                  <input
+                    id="edit-detalhe"
+                    type="text"
+                    value={editingItem.detalhe}
+                    onChange={(e) => setEditingItem({ ...editingItem, detalhe: e.target.value })}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-categoria" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Categoria
+                  </label>
+                  <select
+                    id="edit-categoria"
+                    value={editingItem.categoria}
+                    onChange={(e) => {
+                      const cat = e.target.value;
+                      const defSub =
+                        getSubcategoriesFor(
+                          editingItem.tipo === 'receita' ? 'receita' : 'despesa',
+                          cat
+                        )[0] || 'Diversos';
+                      setEditingItem({ ...editingItem, categoria: cat, subcategoria: defSub });
+                    }}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  >
+                    {getCategoriesForTipo(
+                      editingItem.tipo === 'receita' ? 'receita' : 'despesa'
+                    ).map((cat) => (
+                      <option key={cat} value={cat}>
+                        {cat}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="edit-subcategoria" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Subcategoria
+                  </label>
+                  <input
+                    id="edit-subcategoria"
+                    type="text"
+                    value={editingItem.subcategoria}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, subcategoria: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-data" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Data da compra
+                  </label>
+                  <input
+                    id="edit-data"
+                    type="date"
+                    value={editingItem.dataCompra}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, dataCompra: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-competencia" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Competência
+                  </label>
+                  <input
+                    id="edit-competencia"
+                    type="month"
+                    value={editingItem.competencia}
+                    onChange={(e) =>
+                      setEditingItem({ ...editingItem, competencia: e.target.value })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  />
+                </div>
+                <div>
+                  <label htmlFor="edit-pagamento" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Forma de pagamento
+                  </label>
+                  <select
+                    id="edit-pagamento"
+                    value={editingItem.formaPagamento}
+                    onChange={(e) =>
+                      setEditingItem({
+                        ...editingItem,
+                        formaPagamento: e.target.value as FormaPagamento,
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  >
+                    {FORMAS_PAGAMENTO.map((fp) => (
+                      <option key={fp} value={fp}>
+                        {fp}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div>
+                  <label htmlFor="edit-status" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Conciliação
+                  </label>
+                  <select
+                    id="edit-status"
+                    value={editingItem.conciliado}
+                    onChange={(e) =>
+                      setEditingItem({
+                        ...editingItem,
+                        conciliado: e.target.value as ConciliacaoStatus,
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                  >
+                    <option value="pendente">Pendente</option>
+                    <option value="conciliado">Conciliado</option>
+                    <option value="so_extrato">Só no extrato</option>
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="edit-extrato" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Descrição do extrato (opcional)
+                  </label>
+                  <input
+                    id="edit-extrato"
+                    type="text"
+                    value={editingItem.descricaoExtrato || ''}
+                    onChange={(e) =>
+                      setEditingItem({
+                        ...editingItem,
+                        descricaoExtrato: e.target.value || undefined,
+                      })
+                    }
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs min-h-[42px]"
+                  />
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={editingItem.recorrente}
+                  onChange={(e) =>
+                    setEditingItem({ ...editingItem, recorrente: e.target.checked })
+                  }
+                  className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span>Gasto recorrente</span>
+              </label>
+
+              <div className="flex items-center justify-end gap-2.5 pt-3 border-t border-slate-100 dark:border-slate-800">
+                <button
+                  type="button"
+                  onClick={() => setEditingItem(null)}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2.5 text-sm font-medium text-slate-700 dark:text-slate-300 min-h-[44px]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingEdit}
+                  className="rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-60 min-h-[44px]"
+                >
+                  {savingEdit ? 'Salvando...' : 'Salvar alterações'}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Delete Confirmation Modal */}
+      {deletingItem && (
+        <div
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="delete-lancamento-title"
+          className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs"
+        >
+          <div className="w-full max-w-sm rounded-2xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-6 shadow-xl">
+            <h2 id="delete-lancamento-title" className="font-display text-base font-bold text-slate-900 dark:text-white">
+              Excluir lançamento?
+            </h2>
+            <p className="mt-2 text-sm text-slate-600 dark:text-slate-400">
+              Tem certeza que deseja excluir{' '}
+              <strong className="text-slate-900 dark:text-white">
+                {deletingItem.estabelecimento}
+              </strong>{' '}
+              ({formatBRL(deletingItem.valor)})? Esta ação não pode ser desfeita.
+            </p>
+            <div className="mt-5 flex items-center justify-end gap-2.5">
+              <button
+                type="button"
+                onClick={() => setDeletingItem(null)}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 px-4 py-2 text-sm font-medium text-slate-700 dark:text-slate-300 min-h-[42px]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="button"
+                disabled={deletingBusy}
+                onClick={handleConfirmDelete}
+                className="rounded-xl bg-rose-600 px-4 py-2 text-sm font-semibold text-white hover:bg-rose-700 disabled:opacity-60 min-h-[42px]"
+              >
+                {deletingBusy ? 'Excluindo...' : 'Excluir registro'}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+};
