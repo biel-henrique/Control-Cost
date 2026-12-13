@@ -5,6 +5,7 @@ import path from 'path';
 import { fileURLToPath } from 'url';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import {
+  normalizeExtractedStatementLines,
   normalizeParsedDraft,
   normalizeReconciliationPayload,
   normalizeVoiceParsedResponse,
@@ -95,7 +96,7 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '10mb' }));
+  app.use(express.json({ limit: '20mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -381,6 +382,7 @@ async function createApp() {
           id: string;
           tipo?: string;
           dataCompra: string;
+          competencia?: string;
           estabelecimento: string;
           detalhe: string;
           valor: number;
@@ -419,7 +421,7 @@ async function createApp() {
             'Você é um auditor financeiro brasileiro especialista em conciliação bancária e de fatura de cartão.',
             'Cruze as linhas do extrato (`linhasExtrato`) com os lançamentos pendentes do mês (`lancamentosPendentes`), respeitando ENTRADAS (`receita`, como Pix recebido, salário, TED recebida, estorno) e SAÍDAS (`despesa`, compras e pagamentos).',
             'Regras de conciliação:',
-            '1. Um item do extrato corresponde a um lançamento pendente quando ambos têm o mesmo `tipo` (receita com receita, despesa com despesa), valor igual (ou diferença <= R$ 0,05) e data próxima (até 4 dias) ou descrição compatível (ex.: "PIX RECEBIDO STUDIO CRIATIVO" -> "Studio Criativo", "IFD*IFOOD" -> "iFood").',
+            '1. Um item do extrato corresponde a um lançamento pendente quando ambos têm o mesmo `tipo` (receita com receita, despesa com despesa), valor igual OU diferença de arredondamento de até R$ 0,05 (Math.abs(valorExtrato - valorLancamento) <= 0.05, comum em parcelas) e data/competência e descrição/estabelecimento compatíveis (ex.: "PIX RECEBIDO STUDIO CRIATIVO" -> "Studio Criativo", "IFD*IFOOD" -> "iFood", "CENTAURO PARC 02/03" -> "Centauro").',
             '2. Cada lançamento pendente e cada linha do extrato só podem ser vinculados UMA única vez (relação 1:1).',
             '3. Para toda linha do extrato que NÃO teve correspondência em `lancamentosPendentes`, inclua em `onlyInStatement` identificando corretamente `tipo` ("receita" para entradas/Pix recebido/salário/crédito em conta ou "despesa" para custos/pagamentos), com sugestões limpas de estabelecimento/origem, detalhe, categoria, subcategoria, formaPagamento e recorrente.',
             `Categorias permitidas para despesa: ${CATEGORIAS_DESPESA_VALIDAS.join(', ')}.`,
@@ -512,6 +514,170 @@ async function createApp() {
         return;
       }
       res.json({ result });
+    } catch (error) {
+      const mapped = mapGeminiError(error);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  const ALLOWED_STATEMENT_MIME_TYPES = new Set([
+    'application/pdf',
+    'image/png',
+    'image/jpeg',
+    'image/webp',
+  ]);
+
+  const STATEMENT_EXTRACTION_SYSTEM_INSTRUCTION = [
+    'Você é um especialista brasileiro em leitura e extração de dados de faturas de cartão de crédito e extratos bancários.',
+    'Extraia TODAS as linhas de transações reais presentes no documento (PDF, imagem/print ou texto livre) em JSON estruturado.',
+    'Para cada transação extraída, preencha:',
+    '- data: data da compra/lançamento no formato YYYY-MM-DD (converta datas DD/MM ou DD/MM/AAAA usando o ano da fatura ou a competência de referência informada).',
+    '- descricaoExtrato: descrição exata como aparece no extrato ou fatura (ex.: "IFOOD *RESTAURANTE", "CENTAURO PARC 02/03", "PIX RECEBIDO JOAO").',
+    '- valor: valor numérico positivo em reais (ex.: 125.90, sem sinal negativo e sem "R$").',
+    '- tipo: "despesa" para compras, pagamentos, saques, tarifas, IOF ou saídas; "receita" para estornos, créditos na fatura, cashback, reembolsos, Pix recebido, salários ou entradas.',
+    '- parcela: se houver indicação de parcela (ex.: "2/3", "03/10", "PARC 1/6"), informe no formato "atual/total" (ex.: "2/3"); caso contrário, retorne string vazia "".',
+    'IGNORE COMPLETAMENTE e NÃO inclua na lista:',
+    '- Cabeçalhos, rodapés, nomes de colunas, endereços, número de cartão/conta e informações de limite.',
+    '- Linhas de totais, subtotais, resumo da fatura, total a pagar, pagamento mínimo ou parcelamento da fatura.',
+    '- Saldo anterior, saldo final, saldo disponível, saldo bloqueado ou rendimento automático de saldo.',
+    '- Pagamento da fatura anterior (ex.: "Pagamento recebido", "Pagamento efetuado", "Pagamento de fatura", "Crédito pagamento fatura", "Pagto fatura anterior").',
+    'Se não encontrar nenhuma transação válida no documento, retorne transacoes como array vazio [].',
+  ].join('\n');
+
+  app.post('/api/ai/extract-statement', async (req, res) => {
+    try {
+      const { fileBase64, mimeType, fileName, rawText, competencia } = req.body as {
+        fileBase64?: string;
+        mimeType?: string;
+        fileName?: string;
+        rawText?: string;
+        competencia?: string;
+      };
+
+      const hasFile = typeof fileBase64 === 'string' && fileBase64.trim().length > 0;
+      const hasText = typeof rawText === 'string' && rawText.trim().length > 0;
+
+      if (!hasFile && !hasText) {
+        res.status(400).json({
+          error: 'Envie um arquivo (PDF ou imagem) ou cole o texto do extrato para leitura.',
+        });
+        return;
+      }
+
+      if (hasFile && fileBase64!.length > 18_000_000) {
+        res.status(413).json({
+          error: 'O arquivo enviado é muito grande (limite aproximado de 12 MB). Tente um PDF menor ou prints por parte.',
+        });
+        return;
+      }
+
+      const comp =
+        competencia && /^\d{4}-\d{2}$/.test(competencia)
+          ? competencia
+          : new Date().toISOString().slice(0, 7);
+
+      const parts: Array<{ text: string } | { inlineData: { mimeType: string; data: string } }> = [];
+
+      if (hasFile) {
+        const cleanMime = String(mimeType || '')
+          .split(';')[0]
+          .trim()
+          .toLowerCase();
+        const normalizedMime = cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime;
+        if (!ALLOWED_STATEMENT_MIME_TYPES.has(normalizedMime)) {
+          res.status(400).json({
+            error: 'Formato de arquivo não suportado pela leitura com IA. Use PDF, PNG, JPG ou WEBP.',
+          });
+          return;
+        }
+        parts.push({
+          inlineData: {
+            mimeType: normalizedMime,
+            data: fileBase64!.trim(),
+          },
+        });
+        parts.push({
+          text: `Competência de referência: ${comp}. Arquivo: ${String(fileName || 'extrato').slice(0, 120)}. Extraia todas as transações reais deste extrato/fatura ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+        });
+      } else {
+        parts.push({
+          text: `Competência de referência: ${comp}.\nTexto copiado do extrato ou fatura:\n"""\n${rawText!.trim().slice(0, 40000)}\n"""\nExtraia todas as transações reais deste texto ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+        });
+      }
+
+      const ai = getGeminiClient(req);
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: { parts },
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: STATEMENT_EXTRACTION_SYSTEM_INSTRUCTION,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              transacoes: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    data: {
+                      type: Type.STRING,
+                      description: 'Data no formato YYYY-MM-DD',
+                    },
+                    descricaoExtrato: {
+                      type: Type.STRING,
+                      description: 'Descrição original da transação no extrato/fatura',
+                    },
+                    valor: {
+                      type: Type.NUMBER,
+                      description: 'Valor absoluto positivo em reais',
+                    },
+                    tipo: {
+                      type: Type.STRING,
+                      description: 'despesa ou receita (estorno/entrada)',
+                    },
+                    parcela: {
+                      type: Type.STRING,
+                      description: 'Parcela no formato atual/total (ex.: 2/3) ou vazio',
+                    },
+                  },
+                  required: ['data', 'descricaoExtrato', 'valor', 'tipo', 'parcela'],
+                },
+              },
+            },
+            required: ['transacoes'],
+          },
+        },
+      });
+
+      const responseText = response.text;
+      let statementLines;
+      try {
+        const parsed = parseGeminiJsonPayload(responseText);
+        statementLines = normalizeExtractedStatementLines(parsed, {
+          fallbackCompetencia: comp,
+        });
+      } catch (parseErr) {
+        console.error('[FinFluxo /api/ai/extract-statement] Resposta bruta inválida:', responseText);
+        res.status(422).json({
+          error:
+            parseErr instanceof Error
+              ? parseErr.message
+              : 'Não foi possível ler as transações deste documento com a IA. Tente novamente.',
+        });
+        return;
+      }
+
+      if (statementLines.length === 0) {
+        res.status(422).json({
+          error:
+            'Nenhuma transação foi encontrada neste documento. Verifique se a imagem/PDF está legível ou tente colar as linhas diretamente.',
+        });
+        return;
+      }
+
+      res.json({ statementLines });
     } catch (error) {
       const mapped = mapGeminiError(error);
       res.status(mapped.status).json({ error: mapped.message });

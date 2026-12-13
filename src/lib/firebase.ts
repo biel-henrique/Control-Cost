@@ -15,6 +15,7 @@ import {
 import type {
   CreditCardConfig,
   Lancamento,
+  ReconciliationUpdateItem,
   UserApiConfig,
   UserCardsConfig,
 } from '../types/finance';
@@ -71,11 +72,16 @@ export function subscribeUserLancamentos(
           cartaoId: data.cartaoId ? String(data.cartaoId) : undefined,
           cartaoNome: data.cartaoNome ? String(data.cartaoNome) : undefined,
           parcelaAtual: Number(data.parcelaAtual || 1),
+          parcelaInicial:
+            data.parcelaInicial !== undefined && Number.isFinite(Number(data.parcelaInicial))
+              ? Number(data.parcelaInicial)
+              : undefined,
           totalParcelas: Number(data.totalParcelas || 1),
           valor: Number(data.valor || 0),
           recorrente: Boolean(data.recorrente),
           conciliado: data.conciliado || 'pendente',
           descricaoExtrato: data.descricaoExtrato ? String(data.descricaoExtrato) : undefined,
+          observacao: data.observacao ? String(data.observacao) : undefined,
           grupoParcelamentoId: data.grupoParcelamentoId ? String(data.grupoParcelamentoId) : undefined,
           criadoEm: String(data.criadoEm || new Date().toISOString()),
         };
@@ -123,7 +129,7 @@ export async function deleteLancamentoDoc(uid: string, id: string): Promise<void
 
 export async function applyReconciliationBatch(
   uid: string,
-  updates: Array<{ id: string; descricaoExtrato: string }>,
+  updates: ReconciliationUpdateItem[],
   newEntries: Omit<Lancamento, 'id'>[]
 ): Promise<void> {
   const batch = writeBatch(db);
@@ -131,10 +137,18 @@ export async function applyReconciliationBatch(
 
   for (const upd of updates) {
     const ref = doc(db, 'users', uid, 'lancamentos', upd.id);
-    batch.update(ref, {
+    const patch: Record<string, unknown> = {
       conciliado: 'conciliado',
       descricaoExtrato: upd.descricaoExtrato,
-    });
+    };
+    if (
+      typeof upd.valorAjustado === 'number' &&
+      Number.isFinite(upd.valorAjustado) &&
+      upd.valorAjustado > 0
+    ) {
+      patch.valor = Math.round((upd.valorAjustado + Number.EPSILON) * 100) / 100;
+    }
+    batch.update(ref, patch);
   }
 
   for (const entry of newEntries) {

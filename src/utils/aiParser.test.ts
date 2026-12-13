@@ -1,6 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  normalizeExtractedStatementLines,
   normalizeParsedDraft,
   normalizeReconciliationPayload,
   normalizeVoiceParsedResponse,
@@ -134,3 +135,24 @@ test('normalizeVoiceParsedResponse and normalizeReconciliationPayload handle wra
   assert.equal(rec.matched.length, 1);
   assert.equal(rec.matched[0].valorExtrato, 200);
 });
+
+test('normalizeExtractedStatementLines normalizes structured Gemini extractions including estornos, parcelas, and BRL strings', () => {
+  const raw = parseGeminiJsonPayload(
+    '```json\n{"transacoes":[{"data":"10/12/2026","descricaoExtrato":"CENTAURO LOJA 48","valor":"100,00","tipo":"despesa","parcela":"2/3"},{"data":"11/12","descricaoExtrato":"ESTORNO COMPRA DUPLICADA","valor":49.9,"tipo":"estorno","parcela":""},{"data":"2026-12-12","descricaoExtrato":"LINHA INVALIDA ZERO","valor":0,"tipo":"despesa","parcela":""}]}\n```'
+  );
+  const lines = normalizeExtractedStatementLines(raw, { fallbackCompetencia: '2026-12' });
+
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].data, '2026-12-10');
+  assert.equal(lines[0].descricaoExtrato, 'CENTAURO LOJA 48');
+  assert.equal(lines[0].valor, 100);
+  assert.equal(lines[0].tipo, 'despesa');
+  assert.equal(lines[0].parcela, '2/3');
+
+  assert.equal(lines[1].data, '2026-12-11');
+  assert.equal(lines[1].descricaoExtrato, 'ESTORNO COMPRA DUPLICADA');
+  assert.equal(lines[1].valor, 49.9);
+  assert.equal(lines[1].tipo, 'receita');
+  assert.equal(lines[1].parcela, undefined);
+});
+

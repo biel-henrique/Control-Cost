@@ -255,6 +255,14 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
               <span>{metrics.quantidadeDespesas} custos</span>
             )}
           </div>
+          {viewMode === 'caixa' && metrics.emAnaliseTotal > 0 && (
+            <p
+              data-testid="caixa-em-analise-note"
+              className="mt-1 text-[11px] font-medium text-amber-700 dark:text-amber-400 tabular-nums"
+            >
+              Inclui {formatBRL(metrics.emAnaliseTotal)} em análise
+            </p>
+          )}
         </div>
 
         <div className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5">
@@ -964,7 +972,7 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
               <div className="mt-5 h-[220px] w-full min-w-0">
                 <ResponsiveContainer width="100%" height={220} minWidth={200}>
                   <BarChart
-                    key={`inst-${competencia}`}
+                    key={`inst-${competencia}-${viewMode}`}
                     data={metrics.upcomingInstallments}
                     margin={{ top: 8, right: 8, left: 0, bottom: 4 }}
                   >

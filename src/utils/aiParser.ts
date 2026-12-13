@@ -2,12 +2,13 @@ import {
   CATEGORIAS_LIST,
   CATEGORIAS_RECEITA_LIST,
   FORMAS_PAGAMENTO,
+  type BankStatementLine,
   type FormaPagamento,
   type ParsedExpenseDraft,
   type ReconciliationResult,
   type TipoLancamento,
 } from '../types/finance';
-import { parseBrazilianCurrency } from './finance';
+import { extractInstallmentTag, parseBrazilianCurrency, roundCents } from './finance';
 
 const WRAPPER_KEYS = [
   'draft',
@@ -170,6 +171,11 @@ function normalizeTipo(raw: unknown): TipoLancamento {
     token === 'receita' ||
     token === 'entrada' ||
     token === 'recebimento' ||
+    token === 'estorno' ||
+    token === 'estorno/receita' ||
+    token === 'credito' ||
+    token === 'credit' ||
+    token === 'reembolso' ||
     token === 'income' ||
     token === 'credito em conta'
   ) {
@@ -388,3 +394,110 @@ export function normalizeReconciliationPayload(payload: unknown): Reconciliation
 
   return { matched, onlyInStatement };
 }
+
+function normalizeStatementDate(raw: unknown, fallbackDate: string, fallbackYear: number): string {
+  const str = String(raw ?? '').trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(str)) return str;
+
+  const brFull = /^(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})$/.exec(str);
+  if (brFull) {
+    const year = brFull[3].length === 2 ? `20${brFull[3]}` : brFull[3];
+    return `${year}-${brFull[2].padStart(2, '0')}-${brFull[1].padStart(2, '0')}`;
+  }
+
+  const brShort = /^(\d{1,2})[/-](\d{1,2})$/.exec(str);
+  if (brShort) {
+    return `${fallbackYear}-${brShort[2].padStart(2, '0')}-${brShort[1].padStart(2, '0')}`;
+  }
+
+  return normalizeIsoDate(str, fallbackDate);
+}
+
+/**
+ * Defensively normalizes Gemini multimodal/free-text statement extraction payloads
+ * into clean BankStatementLine[] ready for preview and reconciliation.
+ */
+export function normalizeExtractedStatementLines(
+  payload: unknown,
+  options: { fallbackCompetencia: string }
+): BankStatementLine[] {
+  const compMatch = /^(\d{4})-(\d{2})$/.exec(options.fallbackCompetencia || '');
+  const fallbackYear = compMatch ? Number(compMatch[1]) : new Date().getFullYear();
+  const fallbackDate = compMatch
+    ? `${compMatch[1]}-${compMatch[2]}-01`
+    : new Date().toISOString().slice(0, 10);
+
+  let rawList: unknown[] = [];
+  if (Array.isArray(payload)) {
+    rawList = payload;
+  } else if (isRecord(payload)) {
+    const candidateKeys = [
+      'transacoes',
+      'transações',
+      'linhas',
+      'lancamentos',
+      'lançamentos',
+      'items',
+      'statementLines',
+      'data',
+      'result',
+    ];
+    for (const key of candidateKeys) {
+      const val = payload[key];
+      if (Array.isArray(val)) {
+        rawList = val;
+        break;
+      }
+      if (isRecord(val)) {
+        for (const innerKey of candidateKeys) {
+          if (Array.isArray(val[innerKey])) {
+            rawList = val[innerKey] as unknown[];
+            break;
+          }
+        }
+        if (rawList.length > 0) break;
+      }
+    }
+  }
+
+  if (!Array.isArray(rawList)) {
+    return [];
+  }
+
+  const lines: BankStatementLine[] = [];
+  for (const item of rawList) {
+    if (!isRecord(item)) continue;
+
+    const descricao = String(
+      item.descricaoExtrato ?? item.descricao ?? item.description ?? item.estabelecimento ?? ''
+    ).trim();
+    const valor = roundCents(normalizeNumericValor(item.valor ?? item.amount ?? item.value));
+    if (!descricao || !Number.isFinite(valor) || valor <= 0) {
+      continue;
+    }
+
+    const data = normalizeStatementDate(item.data ?? item.dataCompra ?? item.date, fallbackDate, fallbackYear);
+    const tipo = normalizeTipo(item.tipo);
+    const rawParcela = String(item.parcela ?? item.parcelas ?? '').trim();
+    const cleanParcela =
+      rawParcela && /^\d{1,2}\s*\/\s*\d{1,2}$/.test(rawParcela)
+        ? rawParcela.replace(/\s+/g, '')
+        : extractInstallmentTag(rawParcela) || extractInstallmentTag(descricao);
+
+    const sign = tipo === 'receita' ? '+' : '-';
+    const formattedVal = valor.toFixed(2).replace('.', ',');
+
+    lines.push({
+      id: `stmt_ai_${lines.length + 1}`,
+      tipo,
+      data,
+      descricaoExtrato: descricao,
+      valor,
+      ...(cleanParcela ? { parcela: cleanParcela } : {}),
+      rawLine: `${data};${descricao};${sign}${formattedVal}`,
+    });
+  }
+
+  return lines;
+}
+

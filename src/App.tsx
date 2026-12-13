@@ -17,8 +17,13 @@ import {
   Settings,
   Sun,
 } from 'lucide-react';
-import type { CreditCardConfig, Lancamento, ViewMode } from './types/finance';
-import { getCurrentCompetencia, normalizeCreditCards } from './utils/finance';
+import type {
+  CreditCardConfig,
+  Lancamento,
+  ReconciliationUpdateItem,
+  ViewMode,
+} from './types/finance';
+import { getCurrentCompetencia, normalizeCreditCards, roundCents } from './utils/finance';
 import { buildDemoSeedCreditCards, buildDemoSeedLancamentos } from './utils/seedData';
 import {
   addLancamentosBatch,
@@ -176,11 +181,11 @@ export default function App() {
     setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
   };
 
-  const showToast = (msg: string) => {
+  const showToast = (msg: string, durationMs = 3800) => {
     setToast(msg);
     setTimeout(() => {
       setToast((curr) => (curr === msg ? null : curr));
-    }, 3500);
+    }, durationMs);
   };
 
   // Subscribe to Firebase Auth
@@ -373,29 +378,62 @@ export default function App() {
   };
 
   const handleApplyReconciliation = async (
-    updates: Array<{ id: string; descricaoExtrato: string }>,
-    newEntries: Omit<Lancamento, 'id'>[]
+    updates: ReconciliationUpdateItem[],
+    newEntries: Omit<Lancamento, 'id'>[],
+    meta?: { ignoredCount?: number; emAnaliseCount?: number }
   ) => {
-    if (firebaseUser) {
-      await applyReconciliationBatch(firebaseUser.uid, updates, newEntries);
-    } else {
-      const updateMap = new Map(updates.map((u) => [u.id, u.descricaoExtrato]));
-      const updatedList = lancamentos.map((l) =>
-        updateMap.has(l.id)
-          ? {
-              ...l,
-              conciliado: 'conciliado' as const,
-              descricaoExtrato: updateMap.get(l.id),
-            }
-          : l
-      );
-      const created: Lancamento[] = newEntries.map((e, i) => ({
-        ...e,
-        id: `demo_ext_${Date.now()}_${i}`,
-      }));
-      persistDemoList([...created, ...updatedList]);
+    if (updates.length > 0 || newEntries.length > 0) {
+      if (firebaseUser) {
+        await applyReconciliationBatch(firebaseUser.uid, updates, newEntries);
+      } else {
+        const updateMap = new Map(updates.map((u) => [u.id, u]));
+        const updatedList = lancamentos.map((l) => {
+          const upd = updateMap.get(l.id);
+          if (!upd) return l;
+          return {
+            ...l,
+            conciliado: 'conciliado' as const,
+            descricaoExtrato: upd.descricaoExtrato,
+            ...(typeof upd.valorAjustado === 'number' && Number.isFinite(upd.valorAjustado)
+              ? { valor: roundCents(upd.valorAjustado) }
+              : {}),
+          };
+        });
+        const created: Lancamento[] = newEntries.map((e, i) => ({
+          ...e,
+          id: `demo_ext_${Date.now()}_${i}`,
+        }));
+        persistDemoList([...created, ...updatedList]);
+      }
     }
-    showToast('Conciliação aplicada com sucesso.');
+
+    const adjustedCount = updates.filter(
+      (u) => typeof u.valorAjustado === 'number' && Number.isFinite(u.valorAjustado)
+    ).length;
+    const emAnaliseCount = meta?.emAnaliseCount || 0;
+    const ignoredCount = meta?.ignoredCount || 0;
+
+    if (adjustedCount > 0) {
+      showToast(
+        `Conciliação concluída · ${adjustedCount} ${
+          adjustedCount === 1 ? 'lançamento ajustado' : 'lançamentos ajustados'
+        } por arredondamento do extrato`,
+        4800
+      );
+    } else if (emAnaliseCount > 0) {
+      showToast(
+        `Conciliação concluída · ${emAnaliseCount} ${
+          emAnaliseCount === 1 ? 'item enviado' : 'itens enviados'
+        } para análise com o banco`,
+        4500
+      );
+    } else if (updates.length === 0 && newEntries.length === 0 && ignoredCount > 0) {
+      showToast(
+        `${ignoredCount} ${ignoredCount === 1 ? 'item ignorado' : 'itens ignorados'} nesta conciliação.`
+      );
+    } else {
+      showToast('Conciliação concluída com sucesso.');
+    }
   };
 
   const handleSaveApiKey = async (key: string) => {
@@ -674,8 +712,10 @@ export default function App() {
                   lancamentos={lancamentos}
                   competencia={competencia}
                   userApiKey={savedApiKey}
+                  creditCards={creditCards}
                   onChangeCompetencia={setCompetencia}
                   onApplyReconciliation={handleApplyReconciliation}
+                  onUpdateLancamento={handleUpdateLancamento}
                   onNavigateSettings={() => setActiveTab('configuracoes')}
                 />
               )}
@@ -733,7 +773,8 @@ export default function App() {
         <div
           role="status"
           aria-live="polite"
-          className="fixed bottom-20 right-4 md:bottom-6 md:right-6 z-50 flex items-center gap-2 rounded-xl bg-slate-900 dark:bg-white px-4 py-2.5 text-xs font-medium text-white dark:text-slate-900 shadow-lg"
+          data-testid="app-toast"
+          className="fixed bottom-20 right-4 md:bottom-6 md:right-6 z-50 flex items-center gap-2 max-w-[calc(100vw-2rem)] sm:max-w-md rounded-xl bg-slate-900 dark:bg-white px-4 py-2.5 text-xs font-medium text-white dark:text-slate-900 shadow-lg"
         >
           <CheckCircle2 className="h-4 w-4 text-teal-400 dark:text-teal-700 shrink-0" aria-hidden="true" />
           <span>{toast}</span>

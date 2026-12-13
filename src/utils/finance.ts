@@ -6,6 +6,8 @@ import {
   getCategoryColor,
   Lancamento,
   ParsedExpenseDraft,
+  ReconciliationMatch,
+  ReconciliationResult,
   TipoLancamento,
   ViewMode,
 } from '../types/finance';
@@ -133,6 +135,23 @@ export function roundCents(value: number): number {
   return Math.round((value + Number.EPSILON) * 100) / 100;
 }
 
+/**
+ * Splits a total purchase amount across `numeroParcelas` using exact integer-cent math,
+ * assigning any remainder cents to the first installment so the sum matches `valorTotal` exactly.
+ */
+export function splitInstallmentAmounts(valorTotal: number, numeroParcelas: number): number[] {
+  const count = Math.max(1, Math.floor(Number(numeroParcelas) || 1));
+  const totalCentavos = Math.round(Math.abs(Number(valorTotal) || 0) * 100);
+  const valorBase = Math.floor(totalCentavos / count);
+  const resto = totalCentavos - valorBase * count;
+
+  const amounts: number[] = [];
+  for (let i = 0; i < count; i++) {
+    amounts.push((i === 0 ? valorBase + resto : valorBase) / 100);
+  }
+  return amounts;
+}
+
 export function expandInstallments(
   draft: ParsedExpenseDraft,
   options?: { treatValorAsTotal?: boolean; grupoId?: string; nowIso?: string }
@@ -155,12 +174,9 @@ export function expandInstallments(
       : totalParcelas > 1;
 
   const rawValor = Math.abs(Number(draft.valor) || 0);
-  const perParcelBase = treatAsTotal
-    ? Math.floor((rawValor * 100) / remainingCount) / 100
-    : roundCents(rawValor);
-
-  const totalAssignedBase = roundCents(perParcelBase * remainingCount);
-  const residue = treatAsTotal ? roundCents(rawValor - totalAssignedBase) : 0;
+  const splitAmounts = treatAsTotal
+    ? splitInstallmentAmounts(rawValor, remainingCount)
+    : Array.from({ length: remainingCount }, () => roundCents(rawValor));
 
   const grupoId =
     totalParcelas > 1
@@ -172,7 +188,7 @@ export function expandInstallments(
 
   for (let i = 0; i < remainingCount; i++) {
     const parcelaNum = startParcela + i;
-    const parcelaValor = i === 0 ? roundCents(perParcelBase + residue) : perParcelBase;
+    const parcelaValor = splitAmounts[i];
     const comp = addMonthsToCompetencia(baseCompetencia, i);
 
     const isCreditExpense = tipo !== 'receita' && (draft.formaPagamento || 'Crédito') === 'Crédito';
@@ -189,6 +205,7 @@ export function expandInstallments(
       ...(isCreditExpense && draft.cartaoId ? { cartaoId: draft.cartaoId } : {}),
       ...(isCreditExpense && draft.cartaoNome ? { cartaoNome: draft.cartaoNome.trim() } : {}),
       parcelaAtual: parcelaNum,
+      ...(totalParcelas > 1 ? { parcelaInicial: startParcela } : {}),
       totalParcelas,
       valor: parcelaValor,
       recorrente: Boolean(draft.recorrente),
@@ -532,10 +549,206 @@ function inferStatementLineTipo(params: {
   return 'despesa';
 }
 
+export type StatementFileKind = 'csv' | 'ofx' | 'pdf' | 'image' | 'unsupported';
+
+export interface DetectedStatementFile {
+  kind: StatementFileKind;
+  mimeType: string;
+  label: string;
+}
+
+const IMAGE_EXT_TO_MIME: Record<string, string> = {
+  png: 'image/png',
+  jpg: 'image/jpeg',
+  jpeg: 'image/jpeg',
+  webp: 'image/webp',
+};
+
+export function detectStatementFileKind(file: {
+  name: string;
+  type?: string;
+}): DetectedStatementFile {
+  const name = String(file.name || '').trim().toLowerCase();
+  const ext = name.includes('.') ? name.split('.').pop() || '' : '';
+  const mime = String(file.type || '').trim().toLowerCase();
+
+  if (ext === 'ofx' || mime.includes('ofx')) {
+    return { kind: 'ofx', mimeType: 'application/x-ofx', label: 'OFX' };
+  }
+  if (ext === 'csv' || ext === 'txt' || mime === 'text/csv' || mime === 'text/plain') {
+    return { kind: 'csv', mimeType: 'text/csv', label: ext === 'txt' ? 'TXT' : 'CSV' };
+  }
+  if (ext === 'pdf' || mime === 'application/pdf') {
+    return { kind: 'pdf', mimeType: 'application/pdf', label: 'PDF' };
+  }
+  if (ext in IMAGE_EXT_TO_MIME) {
+    return { kind: 'image', mimeType: IMAGE_EXT_TO_MIME[ext], label: ext.toUpperCase() };
+  }
+  if (mime === 'image/png' || mime === 'image/jpeg' || mime === 'image/webp') {
+    const label = mime === 'image/png' ? 'PNG' : mime === 'image/webp' ? 'WEBP' : 'JPG';
+    return { kind: 'image', mimeType: mime, label };
+  }
+
+  return { kind: 'unsupported', mimeType: mime || 'application/octet-stream', label: ext.toUpperCase() || 'ARQUIVO' };
+}
+
+/**
+ * Extracts a clean installment marker such as "2/3" from a statement description
+ * (e.g. "CENTAURO PARC 02/03", "AMAZON 3/10"), avoiding dates like "10/12/2026".
+ */
+export function extractInstallmentTag(text: string): string | undefined {
+  const str = String(text || '');
+  if (!str) return undefined;
+
+  const explicit = /(?:parc(?:ela)?\.?\s*|p\.?\s*)(\d{1,2})\s*\/\s*(\d{1,2})/i.exec(str);
+  if (explicit) {
+    const cur = Number(explicit[1]);
+    const tot = Number(explicit[2]);
+    if (cur >= 1 && tot >= 2 && tot <= 48 && cur <= tot) {
+      return `${cur}/${tot}`;
+    }
+  }
+
+  const standalone = /(?:^|[\s(-])(\d{1,2})\/(\d{1,2})(?=$|[\s)])/g;
+  let match: RegExpExecArray | null;
+  while ((match = standalone.exec(str)) !== null) {
+    const cur = Number(match[1]);
+    const tot = Number(match[2]);
+    if (cur >= 1 && tot >= 2 && tot <= 48 && cur <= tot) {
+      // Avoid confusing a leading date token with an installment when it's at index 0
+      if (match.index === 0) continue;
+      return `${cur}/${tot}`;
+    }
+  }
+  return undefined;
+}
+
+function extractOfxTag(block: string, tag: string): string {
+  // Supports both XML (<TAG>value</TAG>) and SGML 1.x (<TAG>value\n)
+  const xmlRegex = new RegExp(`<${tag}[^>]*>([^<]*)</${tag}>`, 'i');
+  const xmlMatch = xmlRegex.exec(block);
+  if (xmlMatch && xmlMatch[1] !== undefined) {
+    return xmlMatch[1].trim();
+  }
+  const sgmlRegex = new RegExp(`<${tag}[^>]*>([^<\\r\\n]+)`, 'i');
+  const sgmlMatch = sgmlRegex.exec(block);
+  return sgmlMatch && sgmlMatch[1] ? sgmlMatch[1].trim() : '';
+}
+
+function decodeBasicXmlEntities(str: string): string {
+  return str
+    .replace(/&amp;/gi, '&')
+    .replace(/&lt;/gi, '<')
+    .replace(/&gt;/gi, '>')
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&apos;/gi, "'")
+    .trim();
+}
+
+function parseOfxDate(raw: string, fallbackYear: number): string | null {
+  const clean = String(raw || '').trim();
+  const m = /^(\d{4})(\d{2})(\d{2})/.exec(clean);
+  if (m) {
+    const y = Number(m[1]);
+    const mo = Number(m[2]);
+    const d = Number(m[3]);
+    if (y >= 2000 && y <= 2100 && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+      return `${m[1]}-${m[2]}-${m[3]}`;
+    }
+  }
+  return normalizeDateString(clean, fallbackYear);
+}
+
+/**
+ * Local fast parser for OFX 1.x (SGML) and OFX 2.x (XML) bank & credit card statements.
+ */
+export function parseOfxStatement(
+  rawText: string,
+  fallbackYear = new Date().getFullYear()
+): BankStatementLine[] {
+  const content = String(rawText || '');
+  if (!/<STMTTRN\b/i.test(content)) return [];
+
+  const blocks = content.split(/<STMTTRN\b[^>]*>/i).slice(1);
+  const results: BankStatementLine[] = [];
+
+  for (const rawBlock of blocks) {
+    const endIdx = rawBlock.search(/<\/STMTTRN>/i);
+    const block = endIdx >= 0 ? rawBlock.slice(0, endIdx) : rawBlock;
+
+    const dtRaw = extractOfxTag(block, 'DTPOSTED') || extractOfxTag(block, 'DTUSER');
+    const amtRaw = extractOfxTag(block, 'TRNAMT');
+    const trnType = extractOfxTag(block, 'TRNTYPE').toUpperCase();
+    const name = decodeBasicXmlEntities(extractOfxTag(block, 'NAME'));
+    const memo = decodeBasicXmlEntities(extractOfxTag(block, 'MEMO'));
+
+    const date = parseOfxDate(dtRaw, fallbackYear);
+    const signedAmount = parseBrazilianCurrency(amtRaw);
+    if (!date || !Number.isFinite(signedAmount) || signedAmount === 0) {
+      continue;
+    }
+
+    let descricao = '';
+    if (name && memo) {
+      const nameNorm = normalizeSearchToken(name);
+      const memoNorm = normalizeSearchToken(memo);
+      if (memoNorm.includes(nameNorm)) {
+        descricao = memo;
+      } else if (nameNorm.includes(memoNorm)) {
+        descricao = name;
+      } else {
+        descricao = `${name} - ${memo}`;
+      }
+    } else {
+      descricao = memo || name || 'Lançamento OFX';
+    }
+
+    const explicitOfxType: TipoLancamento | null =
+      trnType === 'CREDIT' || trnType === 'DEP' || trnType === 'INT' || trnType === 'DIV'
+        ? 'receita'
+        : trnType === 'DEBIT' ||
+          trnType === 'PAYMENT' ||
+          trnType === 'POS' ||
+          trnType === 'FEE' ||
+          trnType === 'ATM' ||
+          trnType === 'CHECK' ||
+          trnType === 'XFER'
+        ? signedAmount > 0
+          ? 'receita'
+          : 'despesa'
+        : null;
+
+    const tipo = inferStatementLineTipo({
+      rawAmountToken: amtRaw,
+      parsedSignedAmount: signedAmount,
+      description: descricao,
+      explicitTypeCol: explicitOfxType,
+    });
+
+    const parcela = extractInstallmentTag(descricao);
+
+    results.push({
+      id: `stmt_${results.length + 1}`,
+      tipo,
+      data: date,
+      descricaoExtrato: descricao,
+      valor: Math.abs(roundCents(signedAmount)),
+      ...(parcela ? { parcela } : {}),
+      rawLine: `${date};${descricao};${amtRaw}`,
+    });
+  }
+
+  return results;
+}
+
 export function parseBankStatementText(
   rawText: string,
   fallbackYear = new Date().getFullYear()
 ): BankStatementLine[] {
+  if (/<STMTTRN\b/i.test(rawText || '')) {
+    return parseOfxStatement(rawText, fallbackYear);
+  }
+
   const lines = rawText
     .split(/\r?\n/)
     .map((l) => l.trim())
@@ -599,12 +812,14 @@ export function parseBankStatementText(
             description: descricao,
             explicitTypeCol: explicitType,
           });
+          const parcela = extractInstallmentTag(descricao);
           results.push({
-            id: `stmt_${idx + 1}`,
+            id: `stmt_${results.length + 1}`,
             tipo,
             data: foundDate,
             descricaoExtrato: descricao,
             valor: Math.abs(foundSignedAmount),
+            ...(parcela ? { parcela } : {}),
             rawLine: line,
           });
           continue;
@@ -625,12 +840,14 @@ export function parseBankStatementText(
           parsedSignedAmount: signedAmount,
           description: descricao,
         });
+        const parcela = extractInstallmentTag(descricao);
         results.push({
-          id: `stmt_${idx + 1}`,
+          id: `stmt_${results.length + 1}`,
           tipo,
           data: normDate,
           descricaoExtrato: descricao,
           valor: Math.abs(roundCents(signedAmount)),
+          ...(parcela ? { parcela } : {}),
           rawLine: line,
         });
       }
@@ -673,6 +890,246 @@ export function computeStatementBalance(
     balanco: roundCents(totalEntradas - totalSaidas),
     entradasCount,
     saidasCount,
+  };
+}
+
+export const RECONCILIATION_CENTS_TOLERANCE = 0.05;
+
+export function getCentsDifference(valorLancamento: number, valorExtrato: number): number {
+  const lancCents = Math.round(Math.abs(Number(valorLancamento) || 0) * 100);
+  const stmtCents = Math.round(Math.abs(Number(valorExtrato) || 0) * 100);
+  return stmtCents - lancCents;
+}
+
+export function isWithinCentsTolerance(
+  valorLancamento: number,
+  valorExtrato: number,
+  maxTolerance = RECONCILIATION_CENTS_TOLERANCE
+): boolean {
+  const maxCents = Math.round(Math.abs(maxTolerance) * 100);
+  return Math.abs(getCentsDifference(valorLancamento, valorExtrato)) <= maxCents;
+}
+
+export function hasCentsRoundingDifference(
+  valorLancamento: number,
+  valorExtrato: number,
+  maxTolerance = RECONCILIATION_CENTS_TOLERANCE
+): boolean {
+  const diffCents = Math.abs(getCentsDifference(valorLancamento, valorExtrato));
+  const maxCents = Math.round(Math.abs(maxTolerance) * 100);
+  return diffCents > 0 && diffCents <= maxCents;
+}
+
+const STATEMENT_STOP_TOKENS = new Set([
+  'pix',
+  'ted',
+  'doc',
+  'ebn',
+  'ifd',
+  'pag',
+  'mp',
+  'parc',
+  'parcela',
+  'compra',
+  'loja',
+  'ltda',
+  'sa',
+  'br',
+  'brasil',
+  'sp',
+  'rj',
+  'mg',
+  'de',
+  'do',
+  'da',
+  'dos',
+  'das',
+  'em',
+  'com',
+  'para',
+  'recebido',
+  'enviado',
+  'credito',
+  'debito',
+  'fatura',
+  'pagamento',
+]);
+
+function extractMatchTokens(raw: string): string[] {
+  const normalized = normalizeSearchToken(raw || '').replace(/[^a-z0-9]+/g, ' ');
+  return normalized
+    .split(/\s+/)
+    .filter((token) => token.length >= 3 && !/^\d+$/.test(token) && !STATEMENT_STOP_TOKENS.has(token));
+}
+
+function descriptionsAreCompatible(
+  estabelecimento: string,
+  detalhe: string,
+  descricaoExtrato: string
+): boolean {
+  const normEstab = normalizeSearchToken(estabelecimento).replace(/[^a-z0-9]+/g, '');
+  const normStmt = normalizeSearchToken(descricaoExtrato).replace(/[^a-z0-9]+/g, '');
+
+  if (normEstab.length >= 4 && (normStmt.includes(normEstab) || normEstab.includes(normStmt))) {
+    return true;
+  }
+
+  const lancTokens = new Set([
+    ...extractMatchTokens(estabelecimento),
+    ...extractMatchTokens(detalhe),
+  ]);
+  const stmtTokens = extractMatchTokens(descricaoExtrato);
+
+  if (lancTokens.size === 0 || stmtTokens.length === 0) return false;
+
+  for (const st of stmtTokens) {
+    for (const lt of lancTokens) {
+      if (st === lt) return true;
+      if (st.length >= 4 && lt.length >= 4 && (st.includes(lt) || lt.includes(st))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function isoDateDistanceDays(dateA: string, dateB: string): number | null {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dateA) || !/^\d{4}-\d{2}-\d{2}$/.test(dateB)) return null;
+  const tA = Date.parse(`${dateA}T12:00:00Z`);
+  const tB = Date.parse(`${dateB}T12:00:00Z`);
+  if (!Number.isFinite(tA) || !Number.isFinite(tB)) return null;
+  return Math.round(Math.abs(tA - tB) / 86_400_000);
+}
+
+function dateOrCompetenciaCompatible(
+  pending: Pick<Lancamento, 'dataCompra' | 'competencia' | 'totalParcelas'>,
+  statementDate: string,
+  targetCompetencia: string
+): boolean {
+  const dist = isoDateDistanceDays(pending.dataCompra, statementDate);
+  if (dist !== null && dist <= 7) return true;
+
+  const stmtComp = /^\d{4}-\d{2}-\d{2}$/.test(statementDate) ? statementDate.slice(0, 7) : '';
+  if (stmtComp && pending.competencia === stmtComp) return true;
+  if (pending.competencia === targetCompetencia && (!stmtComp || stmtComp === targetCompetencia)) {
+    return true;
+  }
+  // Installments from earlier purchase dates appear on subsequent invoice months
+  if ((pending.totalParcelas || 1) > 1 && pending.competencia === targetCompetencia) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Post-processes AI reconciliation output to:
+ * 1. Enrich every matched pair with exact cents-rounding metadata (<= R$ 0.05).
+ * 2. Promote any compatible pending↔statement pair missed by the AI when values
+ *    differ by up to R$ 0.05 (e.g., installment rounding) and date/competence +
+ *    description/establishment match.
+ */
+export function reconcileWithCentsTolerance(
+  result: ReconciliationResult,
+  pendingLancamentos: Lancamento[],
+  statementLines: BankStatementLine[],
+  competencia: string,
+  maxTolerance = RECONCILIATION_CENTS_TOLERANCE
+): ReconciliationResult {
+  const pendingById = new Map(pendingLancamentos.map((l) => [l.id, l]));
+  const stmtById = new Map(statementLines.map((s) => [s.id, s]));
+
+  const usedPendingIds = new Set<string>();
+  const usedStatementIds = new Set<string>();
+  const enrichedMatched: ReconciliationMatch[] = [];
+
+  for (const m of result.matched) {
+    const pending = pendingById.get(m.lancamentoId);
+    if (!pending) continue;
+    if (usedPendingIds.has(m.lancamentoId) || usedStatementIds.has(m.statementLineId)) continue;
+
+    const stmtLine = stmtById.get(m.statementLineId);
+    const valorExtrato = roundCents(stmtLine ? stmtLine.valor : m.valorExtrato);
+    const diffCents = getCentsDifference(pending.valor, valorExtrato);
+    const ajusteCentavos = hasCentsRoundingDifference(pending.valor, valorExtrato, maxTolerance);
+
+    usedPendingIds.add(m.lancamentoId);
+    usedStatementIds.add(m.statementLineId);
+
+    enrichedMatched.push({
+      ...m,
+      tipo: pending.tipo === 'receita' ? 'receita' : 'despesa',
+      descricaoExtrato: stmtLine?.descricaoExtrato || m.descricaoExtrato,
+      dataExtrato: stmtLine?.data || m.dataExtrato,
+      valorExtrato,
+      valorAnterior: roundCents(pending.valor),
+      ajusteCentavos,
+      diferencaCentavos: diffCents,
+    });
+  }
+
+  const remainingOnly = [];
+
+  for (const onlyItem of result.onlyInStatement) {
+    if (usedStatementIds.has(onlyItem.statementLineId)) continue;
+    const stmtLine = stmtById.get(onlyItem.statementLineId);
+    const stmtTipo: TipoLancamento =
+      (stmtLine?.tipo ?? onlyItem.tipo) === 'receita' ? 'receita' : 'despesa';
+    const stmtVal = roundCents(stmtLine ? stmtLine.valor : onlyItem.valor);
+    const stmtDate = stmtLine?.data || onlyItem.dataCompra;
+    const stmtDesc = stmtLine?.descricaoExtrato || onlyItem.descricaoExtrato;
+
+    let bestCandidate: { pending: Lancamento; absDiffCents: number; dateDist: number } | null = null;
+
+    for (const pending of pendingLancamentos) {
+      if (usedPendingIds.has(pending.id)) continue;
+      const pendingTipo: TipoLancamento = pending.tipo === 'receita' ? 'receita' : 'despesa';
+      if (pendingTipo !== stmtTipo) continue;
+      if (!isWithinCentsTolerance(pending.valor, stmtVal, maxTolerance)) continue;
+      if (!dateOrCompetenciaCompatible(pending, stmtDate, competencia)) continue;
+      if (!descriptionsAreCompatible(pending.estabelecimento, pending.detalhe, stmtDesc)) continue;
+
+      const absDiffCents = Math.abs(getCentsDifference(pending.valor, stmtVal));
+      const dateDist = isoDateDistanceDays(pending.dataCompra, stmtDate) ?? 30;
+
+      if (
+        !bestCandidate ||
+        absDiffCents < bestCandidate.absDiffCents ||
+        (absDiffCents === bestCandidate.absDiffCents && dateDist < bestCandidate.dateDist)
+      ) {
+        bestCandidate = { pending, absDiffCents, dateDist };
+      }
+    }
+
+    if (bestCandidate) {
+      const { pending } = bestCandidate;
+      const diffCents = getCentsDifference(pending.valor, stmtVal);
+      const ajusteCentavos = hasCentsRoundingDifference(pending.valor, stmtVal, maxTolerance);
+      usedPendingIds.add(pending.id);
+      usedStatementIds.add(onlyItem.statementLineId);
+
+      enrichedMatched.push({
+        statementLineId: onlyItem.statementLineId,
+        lancamentoId: pending.id,
+        tipo: stmtTipo,
+        descricaoExtrato: stmtDesc,
+        dataExtrato: stmtDate,
+        valorExtrato: stmtVal,
+        valorAnterior: roundCents(pending.valor),
+        ajusteCentavos,
+        diferencaCentavos: diffCents,
+        confianca: ajusteCentavos ? 'media' : 'alta',
+        motivo: ajusteCentavos
+          ? `Diferença de ${formatBRL(Math.abs(diffCents) / 100)} com descrição e período compatíveis`
+          : 'Descrição, valor e período compatíveis',
+      });
+    } else {
+      remainingOnly.push(onlyItem);
+    }
+  }
+
+  return {
+    matched: enrichedMatched,
+    onlyInStatement: remainingOnly,
   };
 }
 
@@ -724,6 +1181,9 @@ export interface DashboardMetrics {
   pendentesConciliacao: number;
   conciliadosCount: number;
   soExtratoCount: number;
+  emAnaliseCount: number;
+  emAnaliseTotal: number;
+  estornadoCount: number;
   totalParceladoNoMes: number;
   byCategory: CategorySummary[];
   receitasByCategory: CategorySummary[];
@@ -741,13 +1201,71 @@ export interface DashboardMetrics {
 }
 
 /**
+ * Determines whether an entry counts toward expense/income totals and charts:
+ * - 'estornado': ALWAYS excluded from calculations (kept in history only).
+ * - 'em_analise': excluded in 'consumo' mode (keeps real budget clean),
+ *   INCLUDED in 'caixa' mode (bill remains payable until bank refunds).
+ */
+export function isLancamentoIncludedInTotals(
+  item: Pick<Lancamento, 'conciliado'>,
+  viewMode: ViewMode
+): boolean {
+  if (item.conciliado === 'estornado') return false;
+  if (item.conciliado === 'em_analise' && viewMode === 'consumo') return false;
+  return true;
+}
+
+/**
+ * Infers the starting installment number (parcelaInicial) per installment group
+ * so legacy Firestore records without an explicit `parcelaInicial` field still
+ * start their Consumo schedule on the purchase month.
+ */
+export function buildInstallmentStartMap(
+  lancamentos: ReadonlyArray<
+    Pick<Lancamento, 'grupoParcelamentoId' | 'parcelaAtual' | 'parcelaInicial' | 'totalParcelas'>
+  >
+): Map<string, number> {
+  const startMap = new Map<string, number>();
+
+  for (const item of lancamentos) {
+    if (!item.grupoParcelamentoId) continue;
+    const total = Number(item.totalParcelas) || 1;
+    if (total <= 1) continue;
+
+    if (
+      typeof item.parcelaInicial === 'number' &&
+      Number.isFinite(item.parcelaInicial) &&
+      item.parcelaInicial >= 1
+    ) {
+      startMap.set(item.grupoParcelamentoId, Math.floor(item.parcelaInicial));
+      continue;
+    }
+
+    const current = Math.max(1, Math.floor(Number(item.parcelaAtual) || 1));
+    const existing = startMap.get(item.grupoParcelamentoId);
+    if (existing === undefined || current < existing) {
+      startMap.set(item.grupoParcelamentoId, current);
+    }
+  }
+
+  return startMap;
+}
+
+/**
  * Returns the effective YYYY-MM grouping period for an entry based on the active view mode:
- * - 'consumo': groups all entries (including credit card purchases/installments) by the purchase month (dataCompra).
+ * - 'consumo':
+ *   - One-off entries (1x, Pix, Débito, Dinheiro, Receitas): purchase month (`dataCompra`).
+ *   - Installments (`totalParcelas > 1`): purchase month + `(parcelaAtual - parcelaInicial)` months
+ *     (defaulting `parcelaInicial` to 1, or inferred per group for existing Firestore records).
  * - 'caixa': preserves billing competence (credit card entries appear in their invoice due month).
  */
 export function getLancamentoPeriodMonth(
-  item: Pick<Lancamento, 'dataCompra' | 'competencia'>,
-  viewMode: ViewMode = 'caixa'
+  item: Pick<Lancamento, 'dataCompra' | 'competencia'> &
+    Partial<
+      Pick<Lancamento, 'parcelaAtual' | 'totalParcelas' | 'parcelaInicial' | 'grupoParcelamentoId'>
+    >,
+  viewMode: ViewMode = 'caixa',
+  installmentStartMap?: ReadonlyMap<string, number>
 ): string {
   const purchaseMonth = /^\d{4}-\d{2}-\d{2}$/.test(item.dataCompra || '')
     ? item.dataCompra.slice(0, 7)
@@ -756,10 +1274,34 @@ export function getLancamentoPeriodMonth(
     ? item.competencia
     : '';
 
-  if (viewMode === 'consumo') {
-    return purchaseMonth || billingMonth;
+  if (viewMode === 'caixa') {
+    return billingMonth || purchaseMonth;
   }
-  return billingMonth || purchaseMonth;
+
+  if (!purchaseMonth) {
+    return billingMonth;
+  }
+
+  const totalParcelas = Math.max(1, Math.floor(Number(item.totalParcelas) || 1));
+  if (totalParcelas <= 1) {
+    return purchaseMonth;
+  }
+
+  const parcelaAtual = Math.max(1, Math.floor(Number(item.parcelaAtual) || 1));
+  const explicitStart =
+    typeof item.parcelaInicial === 'number' &&
+    Number.isFinite(item.parcelaInicial) &&
+    item.parcelaInicial >= 1
+      ? Math.floor(item.parcelaInicial)
+      : undefined;
+  const inferredStart =
+    explicitStart ??
+    (item.grupoParcelamentoId ? installmentStartMap?.get(item.grupoParcelamentoId) : undefined) ??
+    1;
+  const parcelaInicial = Math.max(1, Math.min(parcelaAtual, inferredStart));
+  const monthOffset = Math.max(0, parcelaAtual - parcelaInicial);
+
+  return monthOffset === 0 ? purchaseMonth : addMonthsToCompetencia(purchaseMonth, monthOffset);
 }
 
 export function computeDashboardMetrics(
@@ -768,12 +1310,16 @@ export function computeDashboardMetrics(
   selectedCategory: string | null = null,
   viewMode: ViewMode = 'caixa'
 ): DashboardMetrics {
-  const monthItems = lancamentos.filter(
-    (l) => getLancamentoPeriodMonth(l, viewMode) === competencia
+  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
+  const rawMonthItems = lancamentos.filter(
+    (l) => getLancamentoPeriodMonth(l, viewMode, startMap) === competencia
   );
+  const monthItems = rawMonthItems.filter((l) => isLancamentoIncludedInTotals(l, viewMode));
   const prevComp = addMonthsToCompetencia(competencia, -1);
   const prevItems = lancamentos.filter(
-    (l) => getLancamentoPeriodMonth(l, viewMode) === prevComp
+    (l) =>
+      getLancamentoPeriodMonth(l, viewMode, startMap) === prevComp &&
+      isLancamentoIncludedInTotals(l, viewMode)
   );
 
   const monthReceitas = monthItems.filter((l) => l.tipo === 'receita');
@@ -801,6 +1347,14 @@ export function computeDashboardMetrics(
   const pendentesConciliacao = monthItems.filter((l) => l.conciliado === 'pendente').length;
   const conciliadosCount = monthItems.filter((l) => l.conciliado === 'conciliado').length;
   const soExtratoCount = monthItems.filter((l) => l.conciliado === 'so_extrato').length;
+  const monthEmAnaliseDespesas = rawMonthItems.filter(
+    (l) => l.conciliado === 'em_analise' && l.tipo !== 'receita'
+  );
+  const emAnaliseCount = rawMonthItems.filter((l) => l.conciliado === 'em_analise').length;
+  const emAnaliseTotal = roundCents(
+    monthEmAnaliseDespesas.reduce((sum, item) => sum + item.valor, 0)
+  );
+  const estornadoCount = rawMonthItems.filter((l) => l.conciliado === 'estornado').length;
   const totalParceladoNoMes = roundCents(
     monthDespesas.filter((l) => l.totalParcelas > 1).reduce((s, i) => s + i.valor, 0)
   );
@@ -927,7 +1481,11 @@ export function computeDashboardMetrics(
   for (let offset = 0; offset < 6; offset++) {
     const targetComp = addMonthsToCompetencia(competencia, offset);
     const committed = lancamentos.filter(
-      (l) => l.competencia === targetComp && l.tipo !== 'receita' && l.totalParcelas > 1
+      (l) =>
+        getLancamentoPeriodMonth(l, viewMode, startMap) === targetComp &&
+        isLancamentoIncludedInTotals(l, viewMode) &&
+        l.tipo !== 'receita' &&
+        l.totalParcelas > 1
     );
     upcomingInstallments.push({
       competencia: targetComp,
@@ -953,6 +1511,9 @@ export function computeDashboardMetrics(
     pendentesConciliacao,
     conciliadosCount,
     soExtratoCount,
+    emAnaliseCount,
+    emAnaliseTotal,
+    estornadoCount,
     totalParceladoNoMes,
     byCategory,
     receitasByCategory,
@@ -1007,8 +1568,12 @@ export function computePaymentMethodBreakdown(
   competencia: string,
   viewMode: ViewMode = 'caixa'
 ): PaymentMethodSummary[] {
+  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const monthDespesas = lancamentos.filter(
-    (l) => getLancamentoPeriodMonth(l, viewMode) === competencia && l.tipo !== 'receita'
+    (l) =>
+      getLancamentoPeriodMonth(l, viewMode, startMap) === competencia &&
+      isLancamentoIncludedInTotals(l, viewMode) &&
+      l.tipo !== 'receita'
   );
   const totalDespesas = roundCents(monthDespesas.reduce((sum, item) => sum + item.valor, 0));
 
@@ -1060,6 +1625,7 @@ export function computeDailySpendingPace(
   competencia: string,
   viewMode: ViewMode = 'caixa'
 ): DailySpendingPaceResult {
+  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const prevComp = addMonthsToCompetencia(competencia, -1);
   const daysInCurrent = getDaysInCompetencia(competencia);
   const daysInPrev = getDaysInCompetencia(prevComp);
@@ -1069,7 +1635,8 @@ export function computeDailySpendingPace(
 
   for (const item of lancamentos) {
     if (item.tipo === 'receita') continue;
-    const periodMonth = getLancamentoPeriodMonth(item, viewMode);
+    if (!isLancamentoIncludedInTotals(item, viewMode)) continue;
+    const periodMonth = getLancamentoPeriodMonth(item, viewMode, startMap);
     if (periodMonth === competencia) {
       const day = extractClampedDay(item.dataCompra, daysInCurrent);
       currentDaily[day] = roundCents(currentDaily[day] + item.valor);
@@ -1110,9 +1677,10 @@ export function getAvailableCompetencias(
   lancamentos: Lancamento[],
   viewMode: ViewMode = 'caixa'
 ): string[] {
+  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const set = new Set<string>();
   for (const item of lancamentos) {
-    const period = getLancamentoPeriodMonth(item, viewMode);
+    const period = getLancamentoPeriodMonth(item, viewMode, startMap);
     if (/^\d{4}-\d{2}$/.test(period)) {
       set.add(period);
     }
@@ -1136,6 +1704,7 @@ export function computeMonthlyEvolution(
   selectedCompetencias: string[],
   viewMode: ViewMode = 'caixa'
 ): MonthlyEvolutionPoint[] {
+  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const uniqueSorted = Array.from(
     new Set(selectedCompetencias.filter((c) => /^\d{4}-\d{2}$/.test(c)))
   ).sort((a, b) => a.localeCompare(b));
@@ -1147,7 +1716,8 @@ export function computeMonthlyEvolution(
     let despesasCount = 0;
 
     for (const item of lancamentos) {
-      if (getLancamentoPeriodMonth(item, viewMode) !== comp) continue;
+      if (!isLancamentoIncludedInTotals(item, viewMode)) continue;
+      if (getLancamentoPeriodMonth(item, viewMode, startMap) !== comp) continue;
       if (item.tipo === 'receita') {
         recebido = roundCents(recebido + item.valor);
         receitasCount += 1;
@@ -1186,13 +1756,15 @@ export function computeCategoryVariation(
   referenceComp: string,
   viewMode: ViewMode = 'caixa'
 ): CategoryVariationItem[] {
+  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const currentMap = new Map<string, number>();
   const refMap = new Map<string, number>();
 
   for (const item of lancamentos) {
     if (item.tipo === 'receita') continue;
+    if (!isLancamentoIncludedInTotals(item, viewMode)) continue;
     const cat = item.categoria || 'Outros';
-    const period = getLancamentoPeriodMonth(item, viewMode);
+    const period = getLancamentoPeriodMonth(item, viewMode, startMap);
     if (period === currentComp) {
       currentMap.set(cat, roundCents((currentMap.get(cat) || 0) + item.valor));
     } else if (period === referenceComp) {
@@ -1255,13 +1827,14 @@ export function filterLancamentos(
 ): Lancamento[] {
   const q = (filters.search || '').trim().toLowerCase();
   const mode: ViewMode = filters.viewMode ?? 'caixa';
+  const startMap = mode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
 
   return lancamentos
     .filter((item) => {
       if (
         filters.competencia &&
         filters.competencia !== 'todos' &&
-        getLancamentoPeriodMonth(item, mode) !== filters.competencia
+        getLancamentoPeriodMonth(item, mode, startMap) !== filters.competencia
       ) {
         return false;
       }
@@ -1290,6 +1863,7 @@ export function filterLancamentos(
           item.formaPagamento,
           item.cartaoNome || '',
           item.descricaoExtrato || '',
+          item.observacao || '',
           item.tipo === 'receita' ? 'recebimento entrada receita' : 'despesa custo saida',
         ]
           .join(' ')

@@ -8,7 +8,9 @@ import {
   Clock,
   Pencil,
   Plus,
+  RotateCcw,
   Search,
+  ShieldAlert,
   Trash2,
   X,
 } from 'lucide-react';
@@ -26,6 +28,7 @@ import {
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
+  buildInstallmentStartMap,
   calculateCompetenciaForLancamento,
   computeStatementBalance,
   filterLancamentos,
@@ -35,6 +38,7 @@ import {
   formatDateBR,
   formatSignedBRL,
   getLancamentoPeriodMonth,
+  isLancamentoIncludedInTotals,
   validateExpenseDraft,
 } from '../utils/finance';
 import { ViewModeToggle } from './ViewModeToggle';
@@ -77,6 +81,16 @@ const STATUS_META: Record<
     colorClass: 'text-rose-700 dark:text-rose-400',
     Icon: AlertCircle,
   },
+  em_analise: {
+    label: 'Em análise',
+    colorClass: 'text-amber-700 dark:text-amber-400',
+    Icon: ShieldAlert,
+  },
+  estornado: {
+    label: 'Estornado',
+    colorClass: 'text-slate-500 dark:text-slate-400',
+    Icon: RotateCcw,
+  },
 };
 
 export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
@@ -118,6 +132,11 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
     [lancamentos, scope, competencia, viewMode, tipoFilter, search, statusFilter, categoryFilter]
   );
 
+  const installmentStartMap = useMemo(
+    () => buildInstallmentStartMap(lancamentos),
+    [lancamentos]
+  );
+
   const noticeTargetMonth = lastSavedNotice
     ? getLancamentoPeriodMonth(lastSavedNotice, viewMode)
     : null;
@@ -125,11 +144,23 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
   const filteredBalance = useMemo(
     () =>
       computeStatementBalance(
-        filtered.map((item) => ({
-          tipo: item.tipo === 'receita' ? 'receita' : 'despesa',
-          valor: item.valor,
-        }))
+        filtered
+          .filter((item) => isLancamentoIncludedInTotals(item, viewMode))
+          .map((item) => ({
+            tipo: item.tipo === 'receita' ? 'receita' : 'despesa',
+            valor: item.valor,
+          }))
       ),
+    [filtered, viewMode]
+  );
+
+  const filteredEmAnaliseTotal = useMemo(
+    () =>
+      Math.round(
+        filtered
+          .filter((item) => item.conciliado === 'em_analise' && item.tipo !== 'receita')
+          .reduce((acc, item) => acc + item.valor, 0) * 100
+      ) / 100,
     [filtered]
   );
 
@@ -194,6 +225,14 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
               >
                 Custos {formatBRL(filteredBalance.totalSaidas)}
               </span>
+              {viewMode === 'caixa' && filteredEmAnaliseTotal > 0 && (
+                <span
+                  data-testid="list-caixa-em-analise-note"
+                  className="text-amber-700 dark:text-amber-400 font-medium"
+                >
+                  (inclui {formatBRL(filteredEmAnaliseTotal)} em análise)
+                </span>
+              )}
               <span aria-hidden="true">·</span>
               <span
                 data-testid="list-balanco-summary"
@@ -399,6 +438,8 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
               <option value="todos">Todos os status</option>
               <option value="pendente">Pendentes</option>
               <option value="conciliado">Conciliados</option>
+              <option value="em_analise">Em análise</option>
+              <option value="estornado">Estornados</option>
               <option value="so_extrato">Só no extrato</option>
             </select>
           </div>
@@ -445,17 +486,21 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     const st = STATUS_META[item.conciliado] || STATUS_META.pendente;
                     const StatusIcon = st.Icon;
                     const isReceita = item.tipo === 'receita';
+                    const isEstornado = item.conciliado === 'estornado';
                     return (
                       <tr
                         key={item.id}
-                        className="hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors"
+                        className={`hover:bg-slate-50/80 dark:hover:bg-slate-800/40 transition-colors ${
+                          isEstornado ? 'opacity-70' : ''
+                        }`}
                       >
                         <td className="py-3.5 pl-5 pr-3 font-mono text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
                           <div>{formatDateBR(item.dataCompra)}</div>
                           {(scope === 'todos' ||
                             (viewMode === 'consumo' &&
                               item.formaPagamento === 'Crédito' &&
-                              item.competencia !== item.dataCompra.slice(0, 7))) && (
+                              item.competencia !==
+                                getLancamentoPeriodMonth(item, 'consumo', installmentStartMap))) && (
                             <div className="text-[11px] text-slate-400">
                               Fatura {formatCompetenciaShort(item.competencia)}
                             </div>
@@ -469,7 +514,13 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                                 aria-hidden="true"
                               />
                             )}
-                            <p className="font-medium text-slate-900 dark:text-white truncate">
+                            <p
+                              className={`font-medium truncate ${
+                                isEstornado
+                                  ? 'text-slate-500 dark:text-slate-400 line-through'
+                                  : 'text-slate-900 dark:text-white'
+                              }`}
+                            >
                               {item.estabelecimento}
                             </p>
                           </div>
@@ -478,6 +529,11 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                             {item.detalhe || 'Sem detalhe'}
                             {item.descricaoExtrato ? ` · Extrato: ${item.descricaoExtrato}` : ''}
                           </p>
+                          {item.observacao && (
+                            <p className="mt-0.5 text-[11px] text-amber-700 dark:text-amber-400 truncate">
+                              Obs.: {item.observacao}
+                            </p>
+                          )}
                         </td>
                         <td className="py-3.5 px-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap">
                           <span className="font-medium text-slate-800 dark:text-slate-200">
@@ -529,7 +585,9 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                         </td>
                         <td
                           className={`py-3.5 px-3 text-right font-mono font-semibold whitespace-nowrap tabular-nums ${
-                            isReceita
+                            isEstornado
+                              ? 'text-slate-400 dark:text-slate-500 line-through'
+                              : isReceita
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-slate-900 dark:text-white'
                           }`}
@@ -573,11 +631,21 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
               const st = STATUS_META[item.conciliado] || STATUS_META.pendente;
               const StatusIcon = st.Icon;
               const isReceita = item.tipo === 'receita';
+              const isEstornado = item.conciliado === 'estornado';
               return (
-                <article key={item.id} className="p-4 space-y-2">
+                <article
+                  key={item.id}
+                  className={`p-4 space-y-2 ${isEstornado ? 'opacity-70' : ''}`}
+                >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0">
-                      <h3 className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                      <h3
+                        className={`text-sm font-semibold truncate ${
+                          isEstornado
+                            ? 'text-slate-500 dark:text-slate-400 line-through'
+                            : 'text-slate-900 dark:text-white'
+                        }`}
+                      >
                         {item.estabelecimento}
                       </h3>
                       <p className="text-xs text-slate-500 dark:text-slate-400 truncate">
@@ -587,7 +655,9 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     </div>
                     <span
                       className={`font-mono text-sm font-semibold tabular-nums shrink-0 ${
-                        isReceita
+                        isEstornado
+                          ? 'text-slate-400 dark:text-slate-500 line-through'
+                          : isReceita
                           ? 'text-emerald-700 dark:text-emerald-400'
                           : 'text-slate-900 dark:text-white'
                       }`}
@@ -596,16 +666,16 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     </span>
                   </div>
 
-                  <div className="flex items-center justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <div className="truncate">
+                  <div className="flex items-start justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
                       <span>{formatDateBR(item.dataCompra)}</span>
-                      <span className="mx-1" aria-hidden="true">·</span>
+                      <span aria-hidden="true">·</span>
                       <span>{item.categoria}</span>
-                      <span className="mx-1" aria-hidden="true">·</span>
+                      <span aria-hidden="true">·</span>
                       <span>{item.formaPagamento}</span>
                       {item.formaPagamento === 'Crédito' && item.cartaoNome && (
                         <>
-                          <span className="mx-1" aria-hidden="true">·</span>
+                          <span aria-hidden="true">·</span>
                           <span className="font-medium text-slate-700 dark:text-slate-300">
                             {item.cartaoNome}
                           </span>
@@ -613,8 +683,8 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                       )}
                       {item.totalParcelas > 1 && (
                         <>
-                          <span className="mx-1" aria-hidden="true">·</span>
-                          <span className="font-mono">
+                          <span aria-hidden="true">·</span>
+                          <span className="font-mono font-semibold text-teal-700 dark:text-teal-400 tabular-nums">
                             {item.parcelaAtual}/{item.totalParcelas}
                           </span>
                         </>
@@ -630,6 +700,11 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                   {item.descricaoExtrato && (
                     <p className="text-[11px] font-mono text-slate-400 truncate">
                       Extrato: {item.descricaoExtrato}
+                    </p>
+                  )}
+                  {item.observacao && (
+                    <p className="text-[11px] text-amber-700 dark:text-amber-400 truncate">
+                      Obs.: {item.observacao}
                     </p>
                   )}
 
@@ -948,6 +1023,8 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                   >
                     <option value="pendente">Pendente</option>
                     <option value="conciliado">Conciliado</option>
+                    <option value="em_analise">Em análise</option>
+                    <option value="estornado">Estornado</option>
                     <option value="so_extrato">Só no extrato</option>
                   </select>
                 </div>
@@ -966,6 +1043,24 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                       })
                     }
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-xs min-h-[42px]"
+                  />
+                </div>
+                <div className="sm:col-span-2">
+                  <label htmlFor="edit-observacao" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                    Observação / Protocolo (opcional)
+                  </label>
+                  <input
+                    id="edit-observacao"
+                    type="text"
+                    value={editingItem.observacao || ''}
+                    onChange={(e) =>
+                      setEditingItem({
+                        ...editingItem,
+                        observacao: e.target.value || undefined,
+                      })
+                    }
+                    placeholder="Ex.: Protocolo #1234 — ligar no banco"
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
                   />
                 </div>
               </div>

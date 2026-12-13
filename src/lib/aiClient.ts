@@ -8,11 +8,13 @@ import {
   type ReconciliationResult,
 } from '../types/finance';
 import {
+  normalizeExtractedStatementLines,
   normalizeParsedDraft,
   normalizeReconciliationPayload,
   normalizeVoiceParsedResponse,
   parseGeminiJsonPayload,
 } from '../utils/aiParser';
+import { reconcileWithCentsTolerance } from '../utils/finance';
 
 const DIRECT_BYOK_MODELS = ['gemini-4-hydrogen', 'gemini-2.5-flash'] as const;
 
@@ -406,6 +408,7 @@ export async function reconcileStatementWithAI(params: {
     id: l.id,
     tipo: l.tipo || 'despesa',
     dataCompra: l.dataCompra,
+    competencia: l.competencia,
     estabelecimento: l.estabelecimento,
     detalhe: l.detalhe,
     valor: l.valor,
@@ -419,6 +422,7 @@ export async function reconcileStatementWithAI(params: {
     data: s.data,
     descricaoExtrato: s.descricaoExtrato,
     valor: s.valor,
+    ...(s.parcela ? { parcela: s.parcela } : {}),
   }));
 
   const backend = await fetchBackendJson(
@@ -433,7 +437,13 @@ export async function reconcileStatementWithAI(params: {
 
   if (backend.available) {
     const payload = 'result' in backend.data ? backend.data.result : backend.data;
-    return normalizeReconciliationPayload(payload);
+    const normalized = normalizeReconciliationPayload(payload);
+    return reconcileWithCentsTolerance(
+      normalized,
+      params.pendingLancamentos,
+      params.statementLines,
+      params.competencia
+    );
   }
 
   const rawText = await callDirectByokGeminiRest({
@@ -441,7 +451,7 @@ export async function reconcileStatementWithAI(params: {
     systemInstruction: [
       'Você é um auditor financeiro brasileiro especialista em conciliação bancária e de fatura de cartão.',
       'Cruze as linhas do extrato (`linhasExtrato`) com os lançamentos pendentes do mês (`lancamentosPendentes`), respeitando ENTRADAS (`receita`) e SAÍDAS (`despesa`).',
-      '1. Um item corresponde a um lançamento pendente quando ambos têm o mesmo `tipo`, valor igual (ou diferença <= R$ 0,05) e data próxima ou descrição compatível.',
+      '1. Um item corresponde a um lançamento pendente quando ambos têm o mesmo `tipo`, valor igual OU diferença de arredondamento de até R$ 0,05 (Math.abs(valorExtrato - valorLancamento) <= 0.05, muito comum em parcelas), e data/competência e descrição/estabelecimento compatíveis.',
       '2. Relação 1:1 entre linhas do extrato e lançamentos pendentes.',
       '3. Toda linha sem correspondência vai em `onlyInStatement` com sugestões limpas.',
       `Categorias permitidas para despesa: ${CATEGORIAS_LIST.join(', ')}.`,
@@ -526,7 +536,135 @@ export async function reconcileStatementWithAI(params: {
   });
 
   const parsed = parseGeminiJsonPayload(rawText);
-  return normalizeReconciliationPayload(parsed);
+  const normalized = normalizeReconciliationPayload(parsed);
+  return reconcileWithCentsTolerance(
+    normalized,
+    params.pendingLancamentos,
+    params.statementLines,
+    params.competencia
+  );
+}
+
+const STATEMENT_EXTRACTION_RULES = [
+  'Você é um especialista brasileiro em leitura e extração de dados de faturas de cartão de crédito e extratos bancários.',
+  'Extraia TODAS as linhas de transações reais presentes no documento (PDF, imagem/print ou texto livre) em JSON estruturado.',
+  'Para cada transação extraída, preencha:',
+  '- data: data da compra/lançamento no formato YYYY-MM-DD (converta DD/MM ou DD/MM/AAAA usando o ano da fatura ou a competência informada).',
+  '- descricaoExtrato: descrição exata como aparece no extrato/fatura.',
+  '- valor: valor numérico positivo em reais (ex.: 125.90).',
+  '- tipo: "despesa" para compras/saídas ou "receita" para estornos, créditos na fatura, cashback, Pix recebido, salários ou entradas.',
+  '- parcela: se houver parcela (ex.: "2/3"), informe no formato "atual/total"; caso contrário, retorne "".',
+  'IGNORE cabeçalhos, rodapés, totais, subtotais, saldo anterior/final, limite e pagamento da fatura anterior.',
+].join('\n');
+
+export async function extractStatementWithAI(params: {
+  competencia: string;
+  fileBase64?: string;
+  mimeType?: string;
+  fileName?: string;
+  rawText?: string;
+  apiKey?: string;
+}): Promise<BankStatementLine[]> {
+  const hasFile = Boolean(params.fileBase64 && params.fileBase64.trim().length > 0);
+  const hasText = Boolean(params.rawText && params.rawText.trim().length > 0);
+  if (!hasFile && !hasText) {
+    throw new Error('Envie um arquivo (PDF ou imagem) ou cole o texto do extrato para leitura.');
+  }
+
+  const backend = await fetchBackendJson(
+    '/api/ai/extract-statement',
+    {
+      competencia: params.competencia,
+      ...(hasFile
+        ? {
+            fileBase64: params.fileBase64,
+            mimeType: params.mimeType,
+            fileName: params.fileName,
+          }
+        : { rawText: params.rawText }),
+    },
+    params.apiKey
+  );
+
+  if (backend.available) {
+    const payload =
+      'statementLines' in backend.data
+        ? backend.data.statementLines
+        : 'transacoes' in backend.data
+        ? backend.data.transacoes
+        : backend.data;
+    const lines = normalizeExtractedStatementLines(payload, {
+      fallbackCompetencia: params.competencia,
+    });
+    if (lines.length === 0) {
+      throw new Error(
+        'Nenhuma transação foi encontrada neste documento. Verifique se o arquivo está legível ou cole as linhas manualmente.'
+      );
+    }
+    return lines;
+  }
+
+  // Static hosting fallback using user's BYOK key from Configurações
+  const parts: Array<Record<string, unknown>> = [];
+  if (hasFile) {
+    const cleanMime = String(params.mimeType || 'application/pdf')
+      .split(';')[0]
+      .trim()
+      .toLowerCase();
+    const normalizedMime = cleanMime === 'image/jpg' ? 'image/jpeg' : cleanMime;
+    parts.push({
+      inlineData: {
+        mimeType: normalizedMime,
+        data: params.fileBase64!.trim(),
+      },
+    });
+    parts.push({
+      text: `Competência de referência: ${params.competencia}. Arquivo: ${params.fileName || 'extrato'}. Extraia todas as transações reais ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+    });
+  } else {
+    parts.push({
+      text: `Competência de referência: ${params.competencia}.\nTexto do extrato:\n"""\n${params.rawText!.trim().slice(0, 40000)}\n"""\nExtraia todas as transações reais ignorando cabeçalhos, totais, saldo anterior e pagamento da fatura anterior.`,
+    });
+  }
+
+  const rawResponse = await callDirectByokGeminiRest({
+    apiKey: params.apiKey || '',
+    systemInstruction: STATEMENT_EXTRACTION_RULES,
+    parts,
+    responseSchema: {
+      type: 'OBJECT',
+      properties: {
+        transacoes: {
+          type: 'ARRAY',
+          items: {
+            type: 'OBJECT',
+            properties: {
+              data: { type: 'STRING' },
+              descricaoExtrato: { type: 'STRING' },
+              valor: { type: 'NUMBER' },
+              tipo: { type: 'STRING' },
+              parcela: { type: 'STRING' },
+            },
+            required: ['data', 'descricaoExtrato', 'valor', 'tipo', 'parcela'],
+          },
+        },
+      },
+      required: ['transacoes'],
+    },
+  });
+
+  const parsed = parseGeminiJsonPayload(rawResponse);
+  const lines = normalizeExtractedStatementLines(parsed, {
+    fallbackCompetencia: params.competencia,
+  });
+
+  if (lines.length === 0) {
+    throw new Error(
+      'Nenhuma transação foi encontrada neste documento. Verifique se o arquivo está legível ou cole as linhas manualmente.'
+    );
+  }
+
+  return lines;
 }
 
 export async function checkServerAIHealth(): Promise<{ ok: boolean; serverKeyConfigured: boolean }> {

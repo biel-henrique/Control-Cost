@@ -8,7 +8,12 @@ export type FormaPagamento =
   | 'Boleto'
   | 'Transferência';
 
-export type ConciliacaoStatus = 'pendente' | 'conciliado' | 'so_extrato';
+export type ConciliacaoStatus =
+  | 'pendente'
+  | 'conciliado'
+  | 'so_extrato'
+  | 'em_analise'
+  | 'estornado';
 
 export type ViewMode = 'consumo' | 'caixa';
 
@@ -25,11 +30,13 @@ export interface Lancamento {
   cartaoId?: string;
   cartaoNome?: string;
   parcelaAtual: number;
+  parcelaInicial?: number;
   totalParcelas: number;
   valor: number; // valor absoluto positivo em R$
   recorrente: boolean;
   conciliado: ConciliacaoStatus;
   descricaoExtrato?: string;
+  observacao?: string;
   grupoParcelamentoId?: string;
   criadoEm: string;
 }
@@ -72,6 +79,7 @@ export interface BankStatementLine {
   data: string; // YYYY-MM-DD
   descricaoExtrato: string;
   valor: number; // valor positivo em R$
+  parcela?: string; // ex.: "2/3"
   rawLine: string;
 }
 
@@ -82,8 +90,17 @@ export interface ReconciliationMatch {
   descricaoExtrato: string;
   dataExtrato: string;
   valorExtrato: number;
+  valorAnterior?: number;
+  ajusteCentavos?: boolean;
+  diferencaCentavos?: number;
   confianca: 'alta' | 'media';
   motivo: string;
+}
+
+export interface ReconciliationUpdateItem {
+  id: string;
+  descricaoExtrato: string;
+  valorAjustado?: number;
 }
 
 export interface StatementOnlyItem {

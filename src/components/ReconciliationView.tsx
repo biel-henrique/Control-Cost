@@ -3,46 +3,118 @@ import {
   AlertCircle,
   ArrowDownLeft,
   ArrowUpRight,
+  Ban,
   Check,
-  CheckCircle2,
   ChevronLeft,
   ChevronRight,
   FileSpreadsheet,
+  FileText,
+  Image as ImageIcon,
+  Info,
   Loader2,
+  ShieldAlert,
   Sparkles,
   Upload,
+  X,
 } from 'lucide-react';
 import {
   FORMAS_PAGAMENTO,
   getCategoriesForTipo,
   getSubcategoriesFor,
+  type BankStatementLine,
+  type CreditCardConfig,
   type FormaPagamento,
   type Lancamento,
   type ReconciliationResult,
+  type ReconciliationUpdateItem,
   type StatementOnlyItem,
   type TipoLancamento,
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
   computeStatementBalance,
+  detectStatementFileKind,
   formatBRL,
   formatCompetenciaLabel,
   formatDateBR,
   formatSignedBRL,
+  getDefaultCreditCard,
+  hasCentsRoundingDifference,
   parseBankStatementText,
+  parseOfxStatement,
+  roundCents,
 } from '../utils/finance';
 import { buildSampleBankStatementCSV } from '../utils/seedData';
-import { reconcileStatementWithAI } from '../lib/aiClient';
+import { extractStatementWithAI, reconcileStatementWithAI } from '../lib/aiClient';
+import { BankAnalysisAlertPanel } from './BankAnalysisAlertPanel';
+
+interface UploadedFileMeta {
+  name: string;
+  label: string;
+  kind: 'csv' | 'ofx' | 'pdf' | 'image';
+  source: 'local' | 'ai';
+  previewUrl?: string;
+}
+
+const MAX_UPLOAD_BYTES = 12 * 1024 * 1024; // 12 MB
+
+function readFileAsTextSmart(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Não foi possível ler o arquivo selecionado.'));
+    reader.onload = () => {
+      const utf8Text = String(reader.result || '');
+      if (utf8Text.includes('\uFFFD')) {
+        const latinReader = new FileReader();
+        latinReader.onerror = () => resolve(utf8Text);
+        latinReader.onload = () => resolve(String(latinReader.result || utf8Text));
+        latinReader.readAsText(file, 'iso-8859-1');
+        return;
+      }
+      resolve(utf8Text);
+    };
+    reader.readAsText(file, 'utf-8');
+  });
+}
+
+function readFileAsDataUrl(file: File): Promise<{ dataUrl: string; base64: string }> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onerror = () => reject(new Error('Não foi possível ler o arquivo selecionado.'));
+    reader.onload = () => {
+      const dataUrl = String(reader.result || '');
+      const commaIdx = dataUrl.indexOf(',');
+      const base64 = commaIdx >= 0 ? dataUrl.slice(commaIdx + 1) : dataUrl;
+      resolve({ dataUrl, base64 });
+    };
+    reader.readAsDataURL(file);
+  });
+}
+
+const CENTS_ADJUSTMENT_TOOLTIP =
+  'Diferença de arredondamento de parcela ajustada conforme o extrato';
+
+type StatementOnlyDecision = 'reconheco' | 'em_analise' | 'ignorar';
+
+interface EditableStatementOnlyItem extends StatementOnlyItem {
+  decision: StatementOnlyDecision;
+  observacao: string;
+  cartaoId?: string;
+  cartaoNome?: string;
+}
 
 interface ReconciliationViewProps {
   lancamentos: Lancamento[];
   competencia: string;
   userApiKey: string;
+  creditCards?: CreditCardConfig[];
   onChangeCompetencia: (comp: string) => void;
   onApplyReconciliation: (
-    updates: Array<{ id: string; descricaoExtrato: string }>,
-    newEntries: Omit<Lancamento, 'id'>[]
+    updates: ReconciliationUpdateItem[],
+    newEntries: Omit<Lancamento, 'id'>[],
+    meta?: { ignoredCount?: number; emAnaliseCount?: number }
   ) => Promise<void>;
+  onUpdateLancamento: (id: string, patch: Partial<Omit<Lancamento, 'id'>>) => Promise<void>;
   onNavigateSettings: () => void;
 }
 
@@ -50,25 +122,30 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   lancamentos,
   competencia,
   userApiKey,
+  creditCards = [],
   onChangeCompetencia,
   onApplyReconciliation,
+  onUpdateLancamento,
   onNavigateSettings,
 }) => {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const [rawText, setRawText] = useState('');
-  const [fileName, setFileName] = useState<string | null>(null);
+  const [uploadedMeta, setUploadedMeta] = useState<UploadedFileMeta | null>(null);
+  const [extractedLines, setExtractedLines] = useState<BankStatementLine[] | null>(null);
+  const [extracting, setExtracting] = useState(false);
+  const [extractingLabel, setExtractingLabel] = useState('');
+  const [isDragging, setIsDragging] = useState(false);
   const [tipoOverrides, setTipoOverrides] = useState<Record<string, TipoLancamento>>({});
   const [showLinePreview, setShowLinePreview] = useState(true);
   const [loading, setLoading] = useState(false);
   const [applying, setApplying] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const [successMsg, setSuccessMsg] = useState<string | null>(null);
+  const [openTooltipId, setOpenTooltipId] = useState<string | null>(null);
 
   const [result, setResult] = useState<ReconciliationResult | null>(null);
   const [selectedMatchIds, setSelectedMatchIds] = useState<Record<string, boolean>>({});
-  const [editableOnlyItems, setEditableOnlyItems] = useState<
-    Array<StatementOnlyItem & { selected: boolean }>
-  >([]);
+  const [editableOnlyItems, setEditableOnlyItems] = useState<EditableStatementOnlyItem[]>([]);
+  const defaultCard = useMemo(() => getDefaultCreditCard(creditCards), [creditCards]);
 
   const pendingForMonth = useMemo(
     () =>
@@ -78,40 +155,205 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     [lancamentos, competencia]
   );
 
-  const parsedLines = useMemo(() => {
+  const localParsedLines = useMemo(() => {
     const year = Number(competencia.split('-')[0]) || new Date().getFullYear();
-    return parseBankStatementText(rawText, year).map((line) => ({
+    return parseBankStatementText(rawText, year);
+  }, [rawText, competencia]);
+
+  const parsedLines = useMemo(() => {
+    const base = extractedLines !== null ? extractedLines : localParsedLines;
+    return base.map((line) => ({
       ...line,
       tipo: tipoOverrides[line.id] ?? line.tipo,
     }));
-  }, [rawText, competencia, tipoOverrides]);
+  }, [extractedLines, localParsedLines, tipoOverrides]);
+
+  const hasUnparsedFreeText =
+    extractedLines === null && rawText.trim().length > 0 && localParsedLines.length === 0;
 
   const statementBalance = useMemo(
     () => computeStatementBalance(parsedLines),
     [parsedLines]
   );
 
+  const handleClearUploadedFile = () => {
+    setUploadedMeta(null);
+    setExtractedLines(null);
+    setTipoOverrides({});
+    setResult(null);
+    setError(null);
+    if (fileInputRef.current) {
+      fileInputRef.current.value = '';
+    }
+  };
+
+  const processSelectedFile = async (file: File) => {
+    const detected = detectStatementFileKind(file);
+    if (detected.kind === 'unsupported') {
+      setError(
+        `Formato não suportado (${detected.label}). Envie arquivos PDF, CSV, OFX ou imagem (PNG, JPG, WEBP).`
+      );
+      return;
+    }
+
+    if (file.size > MAX_UPLOAD_BYTES) {
+      setError('O arquivo ultrapassa o limite de 12 MB. Envie um PDF menor ou prints por parte.');
+      return;
+    }
+
+    setError(null);
+    setResult(null);
+    setTipoOverrides({});
+
+    const year = Number(competencia.split('-')[0]) || new Date().getFullYear();
+
+    if (detected.kind === 'csv') {
+      try {
+        const text = await readFileAsTextSmart(file);
+        setExtractedLines(null);
+        setRawText(text);
+        setUploadedMeta({
+          name: file.name,
+          label: detected.label,
+          kind: 'csv',
+          source: 'local',
+        });
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Erro ao ler o arquivo CSV.');
+      }
+      return;
+    }
+
+    if (detected.kind === 'ofx') {
+      try {
+        const text = await readFileAsTextSmart(file);
+        const ofxLines = parseOfxStatement(text, year);
+        if (ofxLines.length === 0) {
+          setError(
+            'Não encontramos transações válidas neste arquivo OFX. Verifique o arquivo ou cole as linhas manualmente.'
+          );
+          return;
+        }
+        setRawText('');
+        setExtractedLines(ofxLines);
+        setUploadedMeta({
+          name: file.name,
+          label: 'OFX',
+          kind: 'ofx',
+          source: 'local',
+        });
+        setShowLinePreview(true);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Erro ao interpretar o arquivo OFX.');
+      }
+      return;
+    }
+
+    // PDF or Image -> read as base64 and send to Gemini with structured JSON schema
+    setExtracting(true);
+    setExtractingLabel(
+      detected.kind === 'pdf'
+        ? `Lendo PDF "${file.name}" com Gemini...`
+        : `Lendo print "${file.name}" com Gemini...`
+    );
+    try {
+      const { dataUrl, base64 } = await readFileAsDataUrl(file);
+      const previewUrl = detected.kind === 'image' ? dataUrl : undefined;
+      setUploadedMeta({
+        name: file.name,
+        label: detected.label,
+        kind: detected.kind,
+        source: 'ai',
+        previewUrl,
+      });
+
+      const lines = await extractStatementWithAI({
+        competencia,
+        fileBase64: base64,
+        mimeType: detected.mimeType,
+        fileName: file.name,
+        apiKey: userApiKey,
+      });
+
+      setRawText('');
+      setExtractedLines(lines);
+      setShowLinePreview(true);
+    } catch (err) {
+      setExtractedLines(null);
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível extrair as transações deste arquivo com o Gemini.'
+      );
+    } finally {
+      setExtracting(false);
+      setExtractingLabel('');
+    }
+  };
+
   const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    setFileName(file.name);
-    setTipoOverrides({});
+    void processSelectedFile(file);
+    e.target.value = '';
+  };
+
+  const handleDrop = (e: React.DragEvent<HTMLDivElement>) => {
+    e.preventDefault();
+    e.stopPropagation();
+    setIsDragging(false);
+    if (extracting || loading) return;
+    const file = e.dataTransfer.files?.[0];
+    if (file) {
+      void processSelectedFile(file);
+    }
+  };
+
+  const handleExtractFreeTextWithAI = async (): Promise<BankStatementLine[] | null> => {
+    const cleanText = rawText.trim();
+    if (!cleanText) return null;
+
+    setExtracting(true);
+    setExtractingLabel('Lendo texto colado com Gemini...');
     setError(null);
-    setSuccessMsg(null);
-    const reader = new FileReader();
-    reader.onload = () => {
-      setRawText(String(reader.result || ''));
-    };
-    reader.readAsText(file, 'utf-8');
+    setResult(null);
+    setTipoOverrides({});
+
+    try {
+      const lines = await extractStatementWithAI({
+        competencia,
+        rawText: cleanText,
+        apiKey: userApiKey,
+      });
+      setExtractedLines(lines);
+      setUploadedMeta(null);
+      setShowLinePreview(true);
+      return lines;
+    } catch (err) {
+      setError(
+        err instanceof Error
+          ? err.message
+          : 'Não foi possível extrair as linhas deste texto com o Gemini.'
+      );
+      return null;
+    } finally {
+      setExtracting(false);
+      setExtractingLabel('');
+    }
   };
 
   const handleLoadSample = () => {
-    setFileName(`extrato_${competencia}.csv`);
+    setUploadedMeta({
+      name: `extrato_${competencia}.csv`,
+      label: 'CSV',
+      kind: 'csv',
+      source: 'local',
+    });
+    setExtractedLines(null);
     setTipoOverrides({});
     setRawText(buildSampleBankStatementCSV(competencia));
     setResult(null);
     setError(null);
-    setSuccessMsg(null);
   };
 
   const toggleLineTipo = (lineId: string, currentTipo: TipoLancamento) => {
@@ -122,20 +364,32 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   };
 
   const handleRunAIReconciliation = async () => {
-    if (parsedLines.length === 0) {
-      setError('Cole linhas válidas do extrato ou suba um arquivo CSV com data, descrição e valor.');
+    let linesToReconcile = parsedLines;
+
+    // If user pasted unstructured free text and clicked "Cruzar extrato com IA" directly,
+    // extract it with Gemini first and then reconcile seamlessly.
+    if (linesToReconcile.length === 0 && rawText.trim().length > 0) {
+      const aiLines = await handleExtractFreeTextWithAI();
+      if (!aiLines || aiLines.length === 0) return;
+      linesToReconcile = aiLines;
+    }
+
+    if (linesToReconcile.length === 0) {
+      setError(
+        'Envie um arquivo (PDF, CSV, OFX ou print) ou cole o texto do extrato para conciliar.'
+      );
       return;
     }
 
     setLoading(true);
     setError(null);
-    setSuccessMsg(null);
+    setOpenTooltipId(null);
 
     try {
       const aiResult = await reconcileStatementWithAI({
         competencia,
         pendingLancamentos: pendingForMonth,
-        statementLines: parsedLines,
+        statementLines: linesToReconcile,
         apiKey: userApiKey,
       });
 
@@ -154,12 +408,18 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             : tipo === 'receita'
             ? 'Pix Recebido'
             : 'Outros';
+          const forma = item.formaPagamento || (tipo === 'receita' ? 'Pix' : 'Crédito');
+          const attachCard = tipo !== 'receita' && forma === 'Crédito' ? defaultCard : null;
           return {
             ...item,
             tipo,
             categoria,
+            formaPagamento: forma,
             competencia: item.competencia || competencia,
-            selected: true,
+            decision: 'reconheco',
+            observacao: '',
+            cartaoId: attachCard?.id,
+            cartaoNome: attachCard?.nome,
           };
         })
       );
@@ -173,52 +433,75 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   const handleApply = async () => {
     if (!result) return;
 
-    const updates = result.matched
+    const updates: ReconciliationUpdateItem[] = result.matched
       .filter((m) => selectedMatchIds[m.lancamentoId])
-      .map((m) => ({
-        id: m.lancamentoId,
-        descricaoExtrato: m.descricaoExtrato,
-      }));
+      .map((m) => {
+        const pending = pendingById.get(m.lancamentoId);
+        const valorBase = pending ? pending.valor : m.valorAnterior;
+        const needsCentsAdjustment =
+          valorBase !== undefined && hasCentsRoundingDifference(valorBase, m.valorExtrato);
+        return {
+          id: m.lancamentoId,
+          descricaoExtrato: m.descricaoExtrato,
+          ...(needsCentsAdjustment ? { valorAjustado: roundCents(m.valorExtrato) } : {}),
+        };
+      });
 
     const nowIso = new Date().toISOString();
-    const newEntries: Omit<Lancamento, 'id'>[] = editableOnlyItems
-      .filter((item) => item.selected)
-      .map((item) => ({
-        tipo: item.tipo === 'receita' ? 'receita' : 'despesa',
-        dataCompra: item.dataCompra,
-        competencia: item.competencia || competencia,
-        estabelecimento: item.estabelecimento.trim() || item.descricaoExtrato,
-        detalhe: item.detalhe.trim(),
-        categoria: item.categoria || (item.tipo === 'receita' ? 'Outras Entradas' : 'Outros'),
-        subcategoria: item.subcategoria || 'Diversos',
-        formaPagamento: item.formaPagamento || (item.tipo === 'receita' ? 'Pix' : 'Crédito'),
-        parcelaAtual: 1,
-        totalParcelas: 1,
-        valor: Math.abs(Number(item.valor) || 0),
-        recorrente: Boolean(item.recorrente),
-        conciliado: 'so_extrato',
-        descricaoExtrato: item.descricaoExtrato,
-        criadoEm: nowIso,
-      }));
+    const ignoredCount = editableOnlyItems.filter((item) => item.decision === 'ignorar').length;
+    const emAnaliseCount = editableOnlyItems.filter((item) => item.decision === 'em_analise').length;
 
-    if (updates.length === 0 && newEntries.length === 0) {
-      setError('Selecione ao menos um item conciliado ou somente do extrato para aplicar.');
+    const newEntries: Omit<Lancamento, 'id'>[] = editableOnlyItems
+      .filter((item) => item.decision !== 'ignorar')
+      .map((item) => {
+        const isAnalysis = item.decision === 'em_analise';
+        const tipo: TipoLancamento = item.tipo === 'receita' ? 'receita' : 'despesa';
+        const forma: FormaPagamento = item.formaPagamento || (tipo === 'receita' ? 'Pix' : 'Crédito');
+        const isCreditExpense = tipo !== 'receita' && forma === 'Crédito';
+        const cleanObs = item.observacao.trim();
+
+        return {
+          tipo,
+          dataCompra: item.dataCompra,
+          competencia: item.competencia || competencia,
+          estabelecimento: isAnalysis
+            ? item.descricaoExtrato
+            : item.estabelecimento.trim() || item.descricaoExtrato,
+          detalhe: isAnalysis
+            ? 'Contestação em análise com o banco'
+            : item.detalhe.trim(),
+          categoria: isAnalysis
+            ? tipo === 'receita'
+              ? 'Outras Entradas'
+              : 'Outros'
+            : item.categoria || (tipo === 'receita' ? 'Outras Entradas' : 'Outros'),
+          subcategoria: isAnalysis ? 'Em análise' : item.subcategoria || 'Diversos',
+          formaPagamento: forma,
+          ...(isCreditExpense && item.cartaoId ? { cartaoId: item.cartaoId } : {}),
+          ...(isCreditExpense && item.cartaoNome ? { cartaoNome: item.cartaoNome } : {}),
+          parcelaAtual: 1,
+          totalParcelas: 1,
+          valor: Math.abs(Number(item.valor) || 0),
+          recorrente: isAnalysis ? false : Boolean(item.recorrente),
+          conciliado: isAnalysis ? 'em_analise' : 'conciliado',
+          descricaoExtrato: item.descricaoExtrato,
+          ...(cleanObs ? { observacao: cleanObs } : {}),
+          criadoEm: nowIso,
+        };
+      });
+
+    if (updates.length === 0 && newEntries.length === 0 && ignoredCount === 0) {
+      setError('Selecione ao menos um item conciliado ou defina a ação para os itens do extrato.');
       return;
     }
 
     setApplying(true);
     setError(null);
     try {
-      await onApplyReconciliation(updates, newEntries);
-      setSuccessMsg(
-        `Conciliação aplicada: ${updates.length} ${
-          updates.length === 1 ? 'lançamento conciliado' : 'lançamentos conciliados'
-        } e ${newEntries.length} ${
-          newEntries.length === 1 ? 'novo item categorizado' : 'novos itens categorizados'
-        }.`
-      );
+      await onApplyReconciliation(updates, newEntries, { ignoredCount, emAnaliseCount });
       setResult(null);
       setEditableOnlyItems([]);
+      setOpenTooltipId(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao gravar conciliação.');
     } finally {
@@ -244,7 +527,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       }
     }
     for (const item of editableOnlyItems) {
-      if (item.selected) {
+      if (item.decision === 'reconheco') {
         selectedItems.push({ tipo: item.tipo, valor: item.valor });
       }
     }
@@ -259,7 +542,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             Conciliação de Extrato
           </h1>
           <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-            Suba CSV ou cole o extrato para cruzar entradas e custos com {pendingForMonth.length}{' '}
+            Envie PDF, CSV, OFX, print ou cole o extrato para cruzar entradas e custos com{' '}
+            {pendingForMonth.length}{' '}
             {pendingForMonth.length === 1 ? 'pendente' : 'pendentes'} em{' '}
             {formatCompetenciaLabel(competencia)}
           </p>
@@ -294,15 +578,11 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
         </div>
       </div>
 
-      {successMsg && (
-        <div
-          role="status"
-          className="flex items-center gap-2.5 rounded-2xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-4 py-3 text-sm text-emerald-800 dark:text-emerald-200"
-        >
-          <CheckCircle2 className="h-4 w-4 shrink-0" aria-hidden="true" />
-          <span>{successMsg}</span>
-        </div>
-      )}
+      {/* Pending Bank Analysis Alert Card & Expandable Resolution Panel */}
+      <BankAnalysisAlertPanel
+        lancamentos={lancamentos}
+        onUpdateLancamento={onUpdateLancamento}
+      />
 
       {error && (
         <div
@@ -330,59 +610,183 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               Importar extrato bancário ou fatura
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
-              Identifica automaticamente entradas (+, Pix recebido, salário) e saídas (−, compras) para calcular o balanço
+              Identifica automaticamente entradas (+, Pix recebido, estorno, salário) e saídas (−, compras) para calcular o balanço
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept=".csv,.txt"
-              onChange={handleFileChange}
-              className="hidden"
-            />
-            <button
-              type="button"
-              onClick={() => fileInputRef.current?.click()}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 min-h-[40px] whitespace-nowrap"
-            >
-              <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Subir CSV</span>
-            </button>
-            <button
-              type="button"
-              onClick={handleLoadSample}
-              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 min-h-[40px] whitespace-nowrap"
-            >
-              <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Carregar exemplo</span>
-            </button>
-          </div>
+          <button
+            type="button"
+            onClick={handleLoadSample}
+            disabled={extracting || loading}
+            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/60 px-3.5 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-50 min-h-[40px] whitespace-nowrap"
+          >
+            <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
+            <span>Carregar exemplo</span>
+          </button>
         </div>
 
-        {fileName && (
-          <p className="text-xs text-teal-700 dark:text-teal-400 font-medium">
-            Arquivo carregado: {fileName}
-          </p>
+        {/* Multi-format Drag & Drop Upload Zone */}
+        <input
+          ref={fileInputRef}
+          id="statement-file-input"
+          type="file"
+          accept=".csv,.ofx,.pdf,.png,.jpg,.jpeg,.webp,.txt,application/pdf,text/csv,image/png,image/jpeg,image/webp"
+          onChange={handleFileChange}
+          className="hidden"
+        />
+
+        <div
+          data-testid="statement-upload-dropzone"
+          onDragOver={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            if (!isDragging) setIsDragging(true);
+          }}
+          onDragLeave={(e) => {
+            e.preventDefault();
+            e.stopPropagation();
+            setIsDragging(false);
+          }}
+          onDrop={handleDrop}
+          className={`rounded-xl border-2 border-dashed transition-colors ${
+            isDragging
+              ? 'border-teal-500 bg-teal-50/70 dark:bg-teal-950/40'
+              : 'border-slate-200 dark:border-slate-700/90 bg-slate-50/70 dark:bg-slate-950/50 hover:border-teal-500/70 dark:hover:border-teal-600/70'
+          }`}
+        >
+          <button
+            type="button"
+            disabled={extracting || loading}
+            onClick={() => fileInputRef.current?.click()}
+            className="w-full px-4 py-5 flex flex-col items-center justify-center gap-2 text-center disabled:opacity-60 cursor-pointer"
+          >
+            <span className="inline-flex h-10 w-10 items-center justify-center rounded-xl bg-teal-50 dark:bg-teal-950/70 text-teal-700 dark:text-teal-400">
+              {extracting ? (
+                <Loader2 className="h-5 w-5 animate-spin" aria-hidden="true" />
+              ) : (
+                <Upload className="h-5 w-5" aria-hidden="true" />
+              )}
+            </span>
+            <div className="space-y-0.5">
+              <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                Arraste ou selecione PDF, CSV, OFX ou print do extrato
+              </p>
+              <p className="text-xs text-slate-500 dark:text-slate-400">
+                CSV e OFX são processados na hora · PDF e imagens (PNG, JPG, WEBP) são lidos pelo Gemini
+              </p>
+            </div>
+          </button>
+        </div>
+
+        {/* Active Gemini Document Reading Indicator */}
+        {extracting && (
+          <div
+            role="status"
+            data-testid="statement-extracting-banner"
+            className="rounded-xl border border-teal-200 dark:border-teal-800/80 bg-teal-50/80 dark:bg-teal-950/40 px-4 py-3 flex items-center gap-3 text-xs text-teal-900 dark:text-teal-200"
+          >
+            <Loader2 className="h-4 w-4 animate-spin text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+            <div className="min-w-0">
+              <p className="font-semibold truncate">{extractingLabel || 'Lendo documento com Gemini...'}</p>
+              <p className="text-[11px] text-teal-700/90 dark:text-teal-300/80">
+                Extraindo transações, datas, parcelas e valores (ignorando cabeçalhos, totais e pagamento anterior)
+              </p>
+            </div>
+          </div>
         )}
 
-        <div>
-          <label htmlFor="statement-textarea" className="sr-only">
-            Texto ou CSV do extrato bancário
+        {/* Uploaded File Status Bar */}
+        {uploadedMeta && !extracting && (
+          <div
+            data-testid="uploaded-file-banner"
+            className="rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/80 dark:bg-slate-950/60 px-3.5 py-2.5 flex items-center justify-between gap-3"
+          >
+            <div className="flex items-center gap-2.5 min-w-0">
+              {uploadedMeta.previewUrl ? (
+                <img
+                  src={uploadedMeta.previewUrl}
+                  alt={`Prévia de ${uploadedMeta.name}`}
+                  className="h-9 w-9 rounded-lg object-cover border border-slate-200 dark:border-slate-700 shrink-0"
+                />
+              ) : uploadedMeta.kind === 'pdf' ? (
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 shrink-0">
+                  <FileText className="h-4 w-4" aria-hidden="true" />
+                </span>
+              ) : uploadedMeta.kind === 'image' ? (
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 shrink-0">
+                  <ImageIcon className="h-4 w-4" aria-hidden="true" />
+                </span>
+              ) : (
+                <span className="inline-flex h-8 w-8 items-center justify-center rounded-lg bg-teal-50 dark:bg-teal-950/60 text-teal-700 dark:text-teal-300 shrink-0">
+                  <FileSpreadsheet className="h-4 w-4" aria-hidden="true" />
+                </span>
+              )}
+              <div className="min-w-0">
+                <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                  {uploadedMeta.name}
+                </p>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  {uploadedMeta.label} ·{' '}
+                  {uploadedMeta.source === 'ai'
+                    ? 'Extraído via Gemini'
+                    : 'Lido localmente no navegador'}
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={handleClearUploadedFile}
+              aria-label="Remover arquivo selecionado"
+              className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-slate-500 hover:bg-slate-200/70 dark:hover:bg-slate-800 hover:text-slate-800 dark:hover:text-white shrink-0"
+            >
+              <X className="h-4 w-4" aria-hidden="true" />
+            </button>
+          </div>
+        )}
+
+        <div className="space-y-2">
+          <label
+            htmlFor="statement-textarea"
+            className="block text-xs font-medium text-slate-600 dark:text-slate-300"
+          >
+            Ou cole linhas copiadas do internet banking / app (CSV, OFX ou texto livre)
           </label>
           <textarea
             id="statement-textarea"
-            rows={6}
+            rows={5}
             value={rawText}
             onChange={(e) => {
               setRawText(e.target.value);
+              if (extractedLines !== null) {
+                setExtractedLines(null);
+              }
+              if (uploadedMeta && uploadedMeta.kind !== 'csv') {
+                setUploadedMeta(null);
+              }
               setTipoOverrides({});
               setError(null);
             }}
-            placeholder={'Data;Descricao;Valor\n05/12/2026;CREDITO SALARIO EMPRESA;+6800,00\n09/12/2026;PIX RECEBIDO CLIENTE;+650,00\n09/12/2026;SABOR PAULISTA REST;-38,50'}
+            placeholder={'Data;Descricao;Valor\n05/12/2026;CREDITO SALARIO EMPRESA;+6800,00\n09/12/2026;SABOR PAULISTA REST;-38,50\n\nOu cole texto livre direto do app do banco/fatura...'}
             className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 p-3.5 font-mono text-xs text-slate-900 dark:text-slate-100 placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none"
           />
+
+          {hasUnparsedFreeText && !extracting && (
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-50/90 dark:bg-slate-950/60 px-3.5 py-2.5 text-xs">
+              <span className="text-slate-600 dark:text-slate-300">
+                Texto livre detectado — o Gemini pode ler e estruturar as transações automaticamente.
+              </span>
+              <button
+                type="button"
+                data-testid="extract-free-text-btn"
+                onClick={() => void handleExtractFreeTextWithAI()}
+                disabled={extracting || loading}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-teal-700 px-3 py-1.5 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-50 min-h-[34px] whitespace-nowrap"
+              >
+                <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Ler texto com Gemini</span>
+              </button>
+            </div>
+          )}
         </div>
 
         {/* Live Statement Balance Summary (Recebido - Custo) */}
@@ -477,6 +881,14 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                           <span className="font-mono text-slate-800 dark:text-slate-200 truncate">
                             {line.descricaoExtrato}
                           </span>
+                          {line.parcela && (
+                            <span
+                              data-testid={`stmt-parcela-${line.id}`}
+                              className="rounded-md bg-slate-100 dark:bg-slate-800 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-teal-700 dark:text-teal-400 shrink-0 tabular-nums"
+                            >
+                              {line.parcela}
+                            </span>
+                          )}
                         </div>
                         <div className="flex items-center gap-3 shrink-0">
                           <button
@@ -516,21 +928,29 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               ? `${parsedLines.length} ${
                   parsedLines.length === 1 ? 'linha identificada' : 'linhas identificadas'
                 } (${statementBalance.entradasCount} entradas · ${statementBalance.saidasCount} saídas) · ${pendingForMonth.length} pendentes no mês`
-              : 'Nenhuma linha válida detectada ainda'}
+              : hasUnparsedFreeText
+              ? 'Texto livre pronto para leitura com Gemini'
+              : 'Envie um arquivo ou cole linhas do extrato para começar'}
           </p>
 
           <button
             type="button"
-            disabled={loading || parsedLines.length === 0}
+            disabled={loading || extracting || (parsedLines.length === 0 && !hasUnparsedFreeText)}
             onClick={handleRunAIReconciliation}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50 transition-colors min-h-[44px] whitespace-nowrap"
           >
-            {loading ? (
+            {loading || extracting ? (
               <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />
             ) : (
               <Sparkles className="h-4 w-4" aria-hidden="true" />
             )}
-            <span>{loading ? 'Cruzando com Gemini...' : 'Cruzar extrato com IA'}</span>
+            <span>
+              {extracting
+                ? 'Lendo com Gemini...'
+                : loading
+                ? 'Cruzando com Gemini...'
+                : 'Cruzar extrato com IA'}
+            </span>
           </button>
         </div>
       </section>
@@ -591,9 +1011,18 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                   const pending = pendingById.get(m.lancamentoId);
                   const checked = Boolean(selectedMatchIds[m.lancamentoId]);
                   const isRec = pending?.tipo === 'receita' || m.tipo === 'receita';
+                  const valorOriginal = pending ? pending.valor : m.valorAnterior;
+                  const centsAdjusted =
+                    valorOriginal !== undefined &&
+                    hasCentsRoundingDifference(valorOriginal, m.valorExtrato);
+                  const rowKey = `${m.lancamentoId}-${m.statementLineId}`;
+                  const tooltipOpen = openTooltipId === rowKey;
+                  const prefix = isRec ? '+' : '';
+
                   return (
                     <label
-                      key={`${m.lancamentoId}-${m.statementLineId}`}
+                      key={rowKey}
+                      data-testid={`reconcile-match-${m.lancamentoId}`}
                       className="flex items-start gap-3.5 py-3.5 cursor-pointer"
                     >
                       <input
@@ -609,18 +1038,79 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                       />
                       <div className="flex-1 min-w-0 grid grid-cols-1 md:grid-cols-2 gap-2">
                         <div>
-                          <p className="text-sm font-semibold text-slate-900 dark:text-white">
-                            {pending ? pending.estabelecimento : m.lancamentoId}
-                            <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
-                              · {isRec ? 'Entrada' : 'Custo'}
-                            </span>
-                          </p>
-                          <p className="text-xs text-slate-500 dark:text-slate-400">
-                            {pending
-                              ? `${formatDateBR(pending.dataCompra)} · ${pending.categoria} · ${
-                                  isRec ? `+${formatBRL(pending.valor)}` : formatBRL(pending.valor)
-                                }`
-                              : ''}
+                          <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                            <p className="text-sm font-semibold text-slate-900 dark:text-white">
+                              {pending ? pending.estabelecimento : m.lancamentoId}
+                              <span className="ml-2 text-xs font-normal text-slate-500 dark:text-slate-400">
+                                · {isRec ? 'Entrada' : 'Custo'}
+                              </span>
+                            </p>
+                            {centsAdjusted && (
+                              <span className="relative inline-flex items-center group">
+                                <button
+                                  type="button"
+                                  title={CENTS_ADJUSTMENT_TOOLTIP}
+                                  aria-label={`Ajuste de centavos: ${CENTS_ADJUSTMENT_TOOLTIP}`}
+                                  aria-expanded={tooltipOpen}
+                                  data-testid={`cents-badge-${m.lancamentoId}`}
+                                  onClick={(e) => {
+                                    e.preventDefault();
+                                    e.stopPropagation();
+                                    setOpenTooltipId((curr) => (curr === rowKey ? null : rowKey));
+                                  }}
+                                  className="inline-flex items-center gap-1 rounded-md border border-amber-200/90 dark:border-amber-800/80 bg-amber-50 dark:bg-amber-950/50 px-1.5 py-0.5 text-[11px] font-medium text-amber-800 dark:text-amber-300 hover:bg-amber-100/80 dark:hover:bg-amber-900/50 transition-colors"
+                                >
+                                  <Info className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                  <span>Ajuste de centavos</span>
+                                </button>
+                                <span
+                                  role="tooltip"
+                                  className={`pointer-events-none absolute left-0 bottom-full mb-1.5 z-30 w-56 rounded-lg bg-slate-900 dark:bg-slate-100 px-2.5 py-1.5 text-[11px] leading-snug text-white dark:text-slate-900 shadow-lg transition-opacity ${
+                                    tooltipOpen
+                                      ? 'opacity-100'
+                                      : 'opacity-0 group-hover:opacity-100 group-focus-within:opacity-100'
+                                  }`}
+                                >
+                                  {CENTS_ADJUSTMENT_TOOLTIP}
+                                </span>
+                              </span>
+                            )}
+                          </div>
+                          <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {pending ? (
+                              <>
+                                {formatDateBR(pending.dataCompra)} · {pending.categoria}
+                                {pending.totalParcelas > 1
+                                  ? ` · ${pending.parcelaAtual}/${pending.totalParcelas}`
+                                  : ''}{' '}
+                                ·{' '}
+                                {centsAdjusted && valorOriginal !== undefined ? (
+                                  <span
+                                    data-testid={`cents-diff-${m.lancamentoId}`}
+                                    className="inline-flex items-center gap-1 font-mono"
+                                  >
+                                    <span className="line-through text-slate-400 dark:text-slate-500">
+                                      {prefix}
+                                      {formatBRL(valorOriginal)}
+                                    </span>
+                                    <span aria-hidden="true" className="text-slate-400">
+                                      →
+                                    </span>
+                                    <span className="font-semibold text-teal-700 dark:text-teal-400">
+                                      {prefix}
+                                      {formatBRL(m.valorExtrato)}
+                                    </span>
+                                  </span>
+                                ) : (
+                                  <span className="font-mono">
+                                    {prefix}
+                                    {formatBRL(pending.valor)}
+                                  </span>
+                                )}
+                              </>
+                            ) : (
+                              ''
+                            )}
                           </p>
                         </div>
                         <div className="md:text-right">
@@ -629,8 +1119,25 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                           </p>
                           <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                             {formatDateBR(m.dataExtrato)} ·{' '}
-                            {isRec ? `+${formatBRL(m.valorExtrato)}` : formatBRL(m.valorExtrato)} ·{' '}
-                            {m.motivo}
+                            {centsAdjusted && valorOriginal !== undefined ? (
+                              <span className="inline-flex items-center gap-1 font-mono">
+                                <span className="line-through text-slate-400 dark:text-slate-500">
+                                  {prefix}
+                                  {formatBRL(valorOriginal)}
+                                </span>
+                                <span aria-hidden="true">→</span>
+                                <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                  {prefix}
+                                  {formatBRL(m.valorExtrato)}
+                                </span>
+                              </span>
+                            ) : (
+                              <span className="font-mono">
+                                {prefix}
+                                {formatBRL(m.valorExtrato)}
+                              </span>
+                            )}{' '}
+                            · {m.motivo}
                           </p>
                         </div>
                       </div>
@@ -641,7 +1148,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             )}
           </section>
 
-          {/* Statement-only items (so_extrato) */}
+          {/* Statement-only items — 3-action decision workflow */}
           <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4">
             <div className="flex items-start gap-2.5">
               <AlertCircle className="h-5 w-5 text-rose-600 dark:text-rose-400 shrink-0 mt-0.5" aria-hidden="true" />
@@ -650,8 +1157,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                   Itens somente no extrato ({editableOnlyItems.length})
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  Revise se é Entrada ou Custo e a categoria sugerida pela IA para importar como{' '}
-                  <code className="font-mono">so_extrato</code>
+                  Escolha o destino de cada item: lançar como conciliado, enviar para análise com o banco ou ignorar
                 </p>
               </div>
             </div>
@@ -665,38 +1171,51 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 {editableOnlyItems.map((item, idx) => {
                   const isRec = item.tipo === 'receita';
                   const catOptions = getCategoriesForTipo(isRec ? 'receita' : 'despesa');
+                  const isIgnored = item.decision === 'ignorar';
+                  const isAnalysis = item.decision === 'em_analise';
+                  const isRecognized = item.decision === 'reconheco';
+
+                  const updateItem = (patch: Partial<EditableStatementOnlyItem>) => {
+                    const next = [...editableOnlyItems];
+                    next[idx] = { ...next[idx], ...patch };
+                    setEditableOnlyItems(next);
+                  };
+
                   return (
-                    <div key={item.statementLineId} className="py-4 space-y-3">
+                    <div
+                      key={item.statementLineId}
+                      data-testid={`only-stmt-item-${item.statementLineId}`}
+                      className={`py-4 space-y-3 transition-opacity ${
+                        isIgnored ? 'opacity-65' : ''
+                      }`}
+                    >
                       <div className="flex items-start justify-between gap-3">
-                        <label className="flex items-start gap-3 cursor-pointer min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={item.selected}
-                            onChange={(e) => {
-                              const next = [...editableOnlyItems];
-                              next[idx] = { ...next[idx], selected: e.target.checked };
-                              setEditableOnlyItems(next);
-                            }}
-                            className="mt-1 h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
-                          />
-                          <div className="min-w-0">
-                            <p
-                              className={`font-mono text-xs font-medium ${
-                                isRec
-                                  ? 'text-emerald-700 dark:text-emerald-400'
-                                  : 'text-rose-700 dark:text-rose-400'
-                              }`}
-                            >
-                              {item.descricaoExtrato}
-                            </p>
-                            <p className="text-xs text-slate-500 dark:text-slate-400">
-                              {formatDateBR(item.dataCompra)} · {isRec ? 'Entrada (Recebimento)' : 'Saída (Custo)'}
-                            </p>
-                          </div>
-                        </label>
+                        <div className="min-w-0">
+                          <p
+                            className={`font-mono text-xs font-medium break-words ${
+                              isIgnored
+                                ? 'line-through text-slate-400 dark:text-slate-500'
+                                : isAnalysis
+                                ? 'text-amber-800 dark:text-amber-300'
+                                : isRec
+                                ? 'text-emerald-700 dark:text-emerald-400'
+                                : 'text-rose-700 dark:text-rose-400'
+                            }`}
+                          >
+                            {item.descricaoExtrato}
+                          </p>
+                          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+                            {formatDateBR(item.dataCompra)} ·{' '}
+                            {isRec ? 'Entrada (Recebimento)' : 'Saída (Custo)'}
+                          </p>
+                        </div>
                         <span
                           className={`font-mono text-sm font-semibold tabular-nums shrink-0 ${
-                            isRec
+                            isIgnored
+                              ? 'line-through text-slate-400 dark:text-slate-500'
+                              : isAnalysis
+                              ? 'text-amber-700 dark:text-amber-300'
+                              : isRec
                               ? 'text-emerald-700 dark:text-emerald-400'
                               : 'text-slate-900 dark:text-white'
                           }`}
@@ -705,8 +1224,61 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                         </span>
                       </div>
 
-                      {item.selected && (
-                        <div className="grid grid-cols-1 sm:grid-cols-5 gap-2.5 pl-7">
+                      {/* 3 Compact Decision Action Buttons */}
+                      <div
+                        role="group"
+                        aria-label={`Ação para ${item.descricaoExtrato}`}
+                        className="flex flex-wrap items-center gap-1.5"
+                      >
+                        <button
+                          type="button"
+                          aria-pressed={isRecognized}
+                          data-testid={`action-reconheco-${item.statementLineId}`}
+                          onClick={() => updateItem({ decision: 'reconheco' })}
+                          className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                            isRecognized
+                              ? 'border-emerald-500/80 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-300'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <Check className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Reconheço (Lançar)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-pressed={isAnalysis}
+                          data-testid={`action-analise-${item.statementLineId}`}
+                          onClick={() => updateItem({ decision: 'em_analise' })}
+                          className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                            isAnalysis
+                              ? 'border-amber-400 dark:border-amber-700 bg-amber-50 dark:bg-amber-950/50 text-amber-900 dark:text-amber-200'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <ShieldAlert className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Não reconheço (Analisar c/ banco)</span>
+                        </button>
+
+                        <button
+                          type="button"
+                          aria-pressed={isIgnored}
+                          data-testid={`action-ignorar-${item.statementLineId}`}
+                          onClick={() => updateItem({ decision: 'ignorar' })}
+                          className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                            isIgnored
+                              ? 'border-slate-400 dark:border-slate-600 bg-slate-200/80 dark:bg-slate-800 text-slate-800 dark:text-slate-200'
+                              : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-400 hover:bg-slate-50 dark:hover:bg-slate-800'
+                          }`}
+                        >
+                          <Ban className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                          <span>Ignorar</span>
+                        </button>
+                      </div>
+
+                      {/* Option 1: Reconheço (Lançar como Conciliado) */}
+                      {isRecognized && (
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-2.5">
                           <select
                             aria-label={`Tipo para ${item.descricaoExtrato}`}
                             value={item.tipo}
@@ -715,32 +1287,28 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                               const nextCats = getCategoriesForTipo(nextTipo);
                               const defCat = nextTipo === 'receita' ? 'Pix Recebido' : nextCats[0];
                               const defSub = getSubcategoriesFor(nextTipo, defCat)[0] || 'Diversos';
-                              const next = [...editableOnlyItems];
-                              next[idx] = {
-                                ...next[idx],
+                              updateItem({
                                 tipo: nextTipo,
                                 categoria: defCat,
                                 subcategoria: defSub,
                                 formaPagamento: nextTipo === 'receita' ? 'Pix' : item.formaPagamento,
-                              };
-                              setEditableOnlyItems(next);
+                                ...(nextTipo === 'receita'
+                                  ? { cartaoId: undefined, cartaoNome: undefined }
+                                  : {}),
+                              });
                             }}
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
                           >
                             <option value="despesa">Custo (Saída)</option>
                             <option value="receita">Recebimento (Entrada)</option>
                           </select>
                           <input
                             type="text"
-                            aria-label={`Estabelecimento para ${item.descricaoExtrato}`}
+                            aria-label={`Descrição amigável para ${item.descricaoExtrato}`}
                             value={item.estabelecimento}
-                            onChange={(e) => {
-                              const next = [...editableOnlyItems];
-                              next[idx] = { ...next[idx], estabelecimento: e.target.value };
-                              setEditableOnlyItems(next);
-                            }}
-                            placeholder={isRec ? 'Origem / Pagador' : 'Estabelecimento'}
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                            onChange={(e) => updateItem({ estabelecimento: e.target.value })}
+                            placeholder={isRec ? 'Origem / Pagador' : 'Descrição amigável'}
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
                           />
                           <select
                             aria-label={`Categoria para ${item.descricaoExtrato}`}
@@ -750,11 +1318,9 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                               const defSub =
                                 getSubcategoriesFor(isRec ? 'receita' : 'despesa', cat)[0] ||
                                 'Diversos';
-                              const next = [...editableOnlyItems];
-                              next[idx] = { ...next[idx], categoria: cat, subcategoria: defSub };
-                              setEditableOnlyItems(next);
+                              updateItem({ categoria: cat, subcategoria: defSub });
                             }}
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
                           >
                             {catOptions.map((cat) => (
                               <option key={cat} value={cat}>
@@ -766,26 +1332,24 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             type="text"
                             aria-label={`Subcategoria para ${item.descricaoExtrato}`}
                             value={item.subcategoria}
-                            onChange={(e) => {
-                              const next = [...editableOnlyItems];
-                              next[idx] = { ...next[idx], subcategoria: e.target.value };
-                              setEditableOnlyItems(next);
-                            }}
+                            onChange={(e) => updateItem({ subcategoria: e.target.value })}
                             placeholder="Subcategoria"
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
                           />
                           <select
                             aria-label={`Forma de pagamento para ${item.descricaoExtrato}`}
                             value={item.formaPagamento}
                             onChange={(e) => {
-                              const next = [...editableOnlyItems];
-                              next[idx] = {
-                                ...next[idx],
-                                formaPagamento: e.target.value as FormaPagamento,
-                              };
-                              setEditableOnlyItems(next);
+                              const nextForma = e.target.value as FormaPagamento;
+                              const card =
+                                !isRec && nextForma === 'Crédito' ? defaultCard : null;
+                              updateItem({
+                                formaPagamento: nextForma,
+                                cartaoId: card?.id,
+                                cartaoNome: card?.nome,
+                              });
                             }}
-                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs"
+                            className="rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
                           >
                             {FORMAS_PAGAMENTO.map((fp) => (
                               <option key={fp} value={fp}>
@@ -794,6 +1358,82 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             ))}
                           </select>
                         </div>
+                      )}
+
+                      {/* Option 2: Não reconheço (Analisar c/ banco) */}
+                      {isAnalysis && (
+                        <div className="rounded-xl border border-amber-200/90 dark:border-amber-800/70 bg-amber-50/70 dark:bg-amber-950/30 p-3 space-y-2.5">
+                          <p className="text-[11px] font-medium text-amber-900 dark:text-amber-200">
+                            Será salvo como <strong>Em análise</strong> mantendo a descrição original do extrato ({item.descricaoExtrato}).
+                          </p>
+                          <div className="grid grid-cols-1 sm:grid-cols-12 gap-2">
+                            <select
+                              aria-label={`Forma ou conta para análise de ${item.descricaoExtrato}`}
+                              value={item.formaPagamento}
+                              onChange={(e) => {
+                                const nextForma = e.target.value as FormaPagamento;
+                                const card =
+                                  nextForma === 'Crédito' ? defaultCard : null;
+                                updateItem({
+                                  formaPagamento: nextForma,
+                                  cartaoId: card?.id,
+                                  cartaoNome: card?.nome,
+                                });
+                              }}
+                              className="sm:col-span-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
+                            >
+                              {FORMAS_PAGAMENTO.map((fp) => (
+                                <option key={fp} value={fp}>
+                                  {fp}
+                                </option>
+                              ))}
+                            </select>
+
+                            {item.formaPagamento === 'Crédito' && creditCards.length > 0 && (
+                              <select
+                                aria-label={`Cartão para análise de ${item.descricaoExtrato}`}
+                                value={item.cartaoId || ''}
+                                onChange={(e) => {
+                                  const card =
+                                    creditCards.find((c) => c.id === e.target.value) || null;
+                                  updateItem({
+                                    cartaoId: card?.id,
+                                    cartaoNome: card?.nome,
+                                  });
+                                }}
+                                className="sm:col-span-3 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white min-h-[38px]"
+                              >
+                                <option value="">Sem cartão</option>
+                                {creditCards.map((c) => (
+                                  <option key={c.id} value={c.id}>
+                                    {c.nome}
+                                  </option>
+                                ))}
+                              </select>
+                            )}
+
+                            <input
+                              type="text"
+                              data-testid={`obs-input-${item.statementLineId}`}
+                              aria-label={`Observação ou protocolo para ${item.descricaoExtrato}`}
+                              value={item.observacao}
+                              onChange={(e) => updateItem({ observacao: e.target.value })}
+                              placeholder="Observação / Protocolo (ex.: Protocolo #1234 — ligar no banco)"
+                              className={`${
+                                item.formaPagamento === 'Crédito' && creditCards.length > 0
+                                  ? 'sm:col-span-6'
+                                  : 'sm:col-span-9'
+                              } rounded-xl border border-amber-200 dark:border-amber-800/80 bg-white dark:bg-slate-950 px-3 py-2 text-xs text-slate-900 dark:text-white placeholder:text-slate-400 min-h-[38px]`}
+                            />
+                          </div>
+                        </div>
+                      )}
+
+                      {/* Option 3: Ignorar */}
+                      {isIgnored && (
+                        <p className="text-xs text-slate-500 dark:text-slate-400">
+                          Descartado desta conciliação sem gravar como despesa (ideal para pagamento da própria fatura ou transferências entre contas).
+                        </p>
                       )}
                     </div>
                   );
