@@ -62,13 +62,6 @@ interface ChatMessage {
   durationLabel?: string;
 }
 
-const EXAMPLE_PROMPTS = [
-  '38,50 almoço no crédito',
-  '300 tênis na Centauro em 3x no crédito',
-  'Salário 6800 caiu hoje na transferência',
-  'Recebi 650 no Pix de freelance',
-];
-
 const MAX_RECORDING_SECONDS = 120;
 
 function createEmptyDraft(
@@ -148,17 +141,6 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
   );
   const [manualValorText, setManualValorText] = useState('');
   const [formErrors, setFormErrors] = useState<string[]>([]);
-
-  const examplePrompts = useMemo(() => {
-    const defaultCard = getDefaultCreditCard(creditCards);
-    if (defaultCard) {
-      return [
-        `200 mercado no crédito ${defaultCard.nome}`,
-        ...EXAMPLE_PROMPTS.slice(1),
-      ];
-    }
-    return EXAMPLE_PROMPTS;
-  }, [creditCards]);
 
   // If cards arrive asynchronously after mount, attach the default card to untouched manualDraft
   useEffect(() => {
@@ -668,24 +650,6 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             </div>
 
             <div className="shrink-0">
-              {/* Quick example buttons */}
-              <div className="border-t border-slate-100 dark:border-slate-800 px-4 py-3 bg-slate-50/70 dark:bg-slate-950/40">
-                <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">Exemplos rápidos:</p>
-                <div className="flex flex-wrap gap-1.5">
-                  {examplePrompts.map((ex) => (
-                    <button
-                      key={ex}
-                      type="button"
-                      disabled={analyzing || isRecording}
-                      onClick={() => handleAnalyze(ex)}
-                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-300 hover:border-teal-600 hover:text-teal-700 dark:hover:text-teal-300 disabled:opacity-50 transition-colors text-left"
-                    >
-                      {ex}
-                    </button>
-                  ))}
-                </div>
-              </div>
-
               {/* Chat Input Form + Voice Recorder */}
               <form
                 onSubmit={(e) => {
