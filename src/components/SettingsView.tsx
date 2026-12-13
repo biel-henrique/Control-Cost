@@ -1,7 +1,5 @@
 import React, { useState } from 'react';
 import {
-  Check,
-  Copy,
   CreditCard,
   Eye,
   EyeOff,
@@ -10,7 +8,6 @@ import {
   Moon,
   Pencil,
   Plus,
-  Shield,
   Star,
   Sun,
   Trash2,
@@ -41,14 +38,6 @@ interface SettingsViewProps {
   onGoogleLogin: () => Promise<void>;
 }
 
-const RECOMMENDED_FIRESTORE_RULES = `rules_version = '2';
-service cloud.firestore {
-  match /databases/{database}/documents {
-    match /users/{userId}/{document=**} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
-    }
-  }
-}`;
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
@@ -68,7 +57,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [savingKey, setSavingKey] = useState(false);
   const [keyStatus, setKeyStatus] = useState<string | null>(null);
   const [keyError, setKeyError] = useState<string | null>(null);
-  const [copiedRules, setCopiedRules] = useState(false);
   const [avatarBroken, setAvatarBroken] = useState(false);
 
   // Credit Cards CRUD state
@@ -253,15 +241,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
-  const handleCopyRules = async () => {
-    try {
-      await navigator.clipboard.writeText(RECOMMENDED_FIRESTORE_RULES);
-      setCopiedRules(true);
-      setTimeout(() => setCopiedRules(false), 2000);
-    } catch {
-      // ignore clipboard restrictions
-    }
-  };
 
   return (
     <div className="space-y-6 max-w-3xl">
@@ -430,7 +409,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 Cartões de Crédito
               </h2>
               <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
-                Cadastre o dia de fechamento e vencimento para calcular automaticamente a competência das compras no crédito. Salvo em{' '}
+                Cadastre o dia de virada da fatura e o vencimento para calcular automaticamente a competência das compras no crédito. Salvo em{' '}
                 <code className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
                   users/{user.uid}/config/cards
                 </code>
@@ -504,7 +483,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                       )}
                     </div>
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
-                      Fecha dia {String(card.diaFechamento).padStart(2, '0')} · Vence dia{' '}
+                      Vira dia {String(card.diaFechamento).padStart(2, '0')} · Vence dia{' '}
                       {String(card.diaVencimento).padStart(2, '0')}
                       {card.diaVencimento < card.diaFechamento && (
                         <span className="font-sans text-slate-400 dark:text-slate-500">
@@ -563,8 +542,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               {editingCardId ? 'Editar cartão de crédito' : 'Novo cartão de crédito'}
             </p>
 
-            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
-              <div className="sm:col-span-6">
+            <div className="space-y-3">
+              <div>
                 <label
                   htmlFor="card-nome-input"
                   className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
@@ -581,40 +560,49 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 />
               </div>
 
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor="card-fechamento-input"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Dia fechamento
-                </label>
-                <input
-                  id="card-fechamento-input"
-                  type="number"
-                  min={1}
-                  max={31}
-                  value={cardFechamento}
-                  onChange={(e) => setCardFechamento(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
-                />
-              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-12 gap-3 items-start">
+                <div className="sm:col-span-8">
+                  <label
+                    htmlFor="card-fechamento-input"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Dia de virada da fatura (Melhor dia de compra)
+                  </label>
+                  <input
+                    id="card-fechamento-input"
+                    type="number"
+                    min={1}
+                    max={31}
+                    aria-describedby="card-fechamento-help"
+                    value={cardFechamento}
+                    onChange={(e) => setCardFechamento(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+                  />
+                  <p
+                    id="card-fechamento-help"
+                    className="mt-1.5 text-[11px] leading-relaxed text-slate-500 dark:text-slate-400"
+                  >
+                    Primeiro dia em que a compra já cai na próxima fatura. Se o banco mostra &apos;Melhor dia&apos; (ex.: C6), use o mesmo número; se mostra &apos;Fecha em&apos; (ex.: XP), some +1 (ex.: fecha 28 → coloque 29).
+                  </p>
+                </div>
 
-              <div className="sm:col-span-3">
-                <label
-                  htmlFor="card-vencimento-input"
-                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
-                >
-                  Dia vencimento
-                </label>
-                <input
-                  id="card-vencimento-input"
-                  type="number"
-                  min={1}
-                  max={31}
-                  value={cardVencimento}
-                  onChange={(e) => setCardVencimento(e.target.value)}
-                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
-                />
+                <div className="sm:col-span-4">
+                  <label
+                    htmlFor="card-vencimento-input"
+                    className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                  >
+                    Dia de vencimento
+                  </label>
+                  <input
+                    id="card-vencimento-input"
+                    type="number"
+                    min={1}
+                    max={31}
+                    value={cardVencimento}
+                    onChange={(e) => setCardVencimento(e.target.value)}
+                    className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+                  />
+                </div>
               </div>
             </div>
 
@@ -697,43 +685,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
           <PWAInstallButton />
         </section>
       </div>
-
-      {/* Firestore Rules Helper */}
-      <details className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5">
-        <summary className="flex items-center justify-between gap-2 cursor-pointer list-none font-display text-sm font-semibold text-slate-900 dark:text-white">
-          <span className="inline-flex items-center gap-2">
-            <Shield className="h-4 w-4 text-teal-700 dark:text-teal-400" aria-hidden="true" />
-            <span>Regras recomendadas para o Firestore (control-cost-74148)</span>
-          </span>
-        </summary>
-        <div className="mt-3 space-y-2.5">
-          <p className="text-xs text-slate-500 dark:text-slate-400">
-            Garanta no Console do Firebase que apenas o usuário autenticado possa ler e gravar em <code className="font-mono">users/&#123;uid&#125;</code>:
-          </p>
-          <div className="relative">
-            <pre className="overflow-x-auto rounded-xl bg-slate-950 p-4 font-mono text-xs text-slate-200">
-              {RECOMMENDED_FIRESTORE_RULES}
-            </pre>
-            <button
-              type="button"
-              onClick={handleCopyRules}
-              className="absolute right-2.5 top-2.5 inline-flex items-center gap-1.5 rounded-lg bg-slate-800 px-2.5 py-1.5 text-xs font-medium text-slate-200 hover:bg-slate-700"
-            >
-              {copiedRules ? (
-                <>
-                  <Check className="h-3.5 w-3.5 text-emerald-400" />
-                  <span>Copiado</span>
-                </>
-              ) : (
-                <>
-                  <Copy className="h-3.5 w-3.5" />
-                  <span>Copiar</span>
-                </>
-              )}
-            </button>
-          </div>
-        </div>
-      </details>
     </div>
   );
 };
