@@ -3,6 +3,7 @@ import {
   Check,
   ChevronDown,
   ChevronUp,
+  Copy,
   RotateCcw,
   Save,
   ShieldAlert,
@@ -13,7 +14,7 @@ import {
   type Lancamento,
   type TipoLancamento,
 } from '../types/finance';
-import { formatBRL, formatDateBR, roundCents } from '../utils/finance';
+import { buildBankDisputeMessage, formatBRL, formatDateBR, roundCents } from '../utils/finance';
 
 interface BankAnalysisAlertPanelProps {
   lancamentos: Lancamento[];
@@ -35,6 +36,7 @@ export const BankAnalysisAlertPanel: React.FC<BankAnalysisAlertPanelProps> = ({
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
   const [confirmDraft, setConfirmDraft] = useState<QuickConfirmDraft | null>(null);
   const [busyId, setBusyId] = useState<string | null>(null);
+  const [copiedId, setCopiedId] = useState<string | null>(null);
 
   const pendingAnalysisItems = useMemo(
     () =>
@@ -127,6 +129,45 @@ export const BankAnalysisAlertPanel: React.FC<BankAnalysisAlertPanelProps> = ({
       }
     } finally {
       setBusyId(null);
+    }
+  };
+
+  const handleCopyDispute = async (item: Lancamento) => {
+    const message = buildBankDisputeMessage({
+      ...item,
+      observacao: getNoteValue(item).trim() || item.observacao,
+    });
+    let copied = false;
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(message);
+        copied = true;
+      }
+    } catch {
+      copied = false;
+    }
+
+    if (!copied) {
+      try {
+        const ta = document.createElement('textarea');
+        ta.value = message;
+        ta.setAttribute('readonly', '');
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        copied = document.execCommand('copy');
+        document.body.removeChild(ta);
+      } catch {
+        copied = false;
+      }
+    }
+
+    if (copied) {
+      setCopiedId(item.id);
+      window.setTimeout(() => {
+        setCopiedId((curr) => (curr === item.id ? null : curr));
+      }, 2200);
     }
   };
 
@@ -267,6 +308,25 @@ export const BankAnalysisAlertPanel: React.FC<BankAnalysisAlertPanelProps> = ({
                   >
                     <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
                     <span>Estornado / Fraudado</span>
+                  </button>
+
+                  <button
+                    type="button"
+                    data-testid={`copy-dispute-${item.id}`}
+                    onClick={() => void handleCopyDispute(item)}
+                    className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800/70 px-3 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition-colors min-h-[38px] whitespace-nowrap"
+                  >
+                    {copiedId === item.id ? (
+                      <>
+                        <Check className="h-3.5 w-3.5 text-teal-600 dark:text-teal-400" aria-hidden="true" />
+                        <span>Texto copiado</span>
+                      </>
+                    ) : (
+                      <>
+                        <Copy className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Copiar contestação</span>
+                      </>
+                    )}
                   </button>
                 </div>
 

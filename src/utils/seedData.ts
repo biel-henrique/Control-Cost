@@ -116,6 +116,8 @@ export function buildDemoSeedLancamentos(referenceDate = new Date()): Lancamento
       categoria: 'Streaming',
       subcategoria: 'Música',
       formaPagamento: 'Crédito',
+      cartaoId: 'card_demo_nubank',
+      cartaoNome: 'Nubank',
       parcelaAtual: 1,
       totalParcelas: 1,
       valor: 27.9,
@@ -169,6 +171,8 @@ export function buildDemoSeedLancamentos(referenceDate = new Date()): Lancamento
       categoria: 'Alimentação',
       subcategoria: 'Restaurantes',
       formaPagamento: 'Crédito',
+      cartaoId: 'card_demo_itau',
+      cartaoNome: 'Itaú',
       parcelaAtual: 1,
       totalParcelas: 1,
       valor: 38.5,
@@ -292,6 +296,8 @@ export function buildDemoSeedLancamentos(referenceDate = new Date()): Lancamento
       categoria: 'Compras',
       subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito',
+      cartaoId: 'card_demo_nubank',
+      cartaoNome: 'Nubank',
       parcelaAtual: 1,
       totalParcelas: 3,
       valor: 100.0,
@@ -310,6 +316,8 @@ export function buildDemoSeedLancamentos(referenceDate = new Date()): Lancamento
       categoria: 'Compras',
       subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito',
+      cartaoId: 'card_demo_nubank',
+      cartaoNome: 'Nubank',
       parcelaAtual: 2,
       totalParcelas: 3,
       valor: 100.0,
@@ -328,6 +336,8 @@ export function buildDemoSeedLancamentos(referenceDate = new Date()): Lancamento
       categoria: 'Compras',
       subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito',
+      cartaoId: 'card_demo_nubank',
+      cartaoNome: 'Nubank',
       parcelaAtual: 3,
       totalParcelas: 3,
       valor: 100.0,
@@ -901,3 +911,42 @@ export function buildSampleBankStatementCSV(competencia = getCurrentCompetencia(
     `12/${month}/${year};STARBUCKS BRASIL CAFE;-26,50`,
   ].join('\n');
 }
+
+export function buildSampleAccountStatementCSV(competencia = getCurrentCompetencia()): string {
+  const [year, month] = competencia.split('-');
+  return [
+    'Data;Descricao;Valor',
+    `07/${month}/${year};PIX ENVIADO IFOOD RESTAURANTES;-94,50`,
+    `09/${month}/${year};PIX RECEBIDO STUDIO CRIATIVO;+650,00`,
+    `10/${month}/${year};PIX ENVIADO UBER *TRIP;-64,20`,
+    `12/${month}/${year};PIX RECEBIDO JOAO RATEIO JANTAR;+120,00`,
+    `21/${month}/${year};COMPRA DEBITO CINEMARK;-112,00`,
+  ].join('\n');
+}
+
+export function buildSampleCardInvoiceCSV(
+  competencia = getCurrentCompetencia(),
+  cardName = ''
+): string {
+  const [year, month] = competencia.split('-');
+  const norm = cardName
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+
+  if (norm.includes('itau')) {
+    return [
+      'Data;Descricao;Valor',
+      `09/${month}/${year};SABOR PAULISTA REST;-38,50`,
+      `12/${month}/${year};STARBUCKS BRASIL CAFE;-26,50`,
+    ].join('\n');
+  }
+
+  return [
+    'Data;Descricao;Valor',
+    `05/${month}/${year};EBN*SPOTIFY BR;-27,90`,
+    `08/${month}/${year};CENTAURO LOJA 048 PARC 01/03;-100,00`,
+    `11/${month}/${year};DROGASIL LOJA 221 SP;-47,80`,
+  ].join('\n');
+}
+

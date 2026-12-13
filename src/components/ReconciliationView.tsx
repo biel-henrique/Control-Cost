@@ -1,4 +1,4 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownLeft,
@@ -7,10 +7,12 @@ import {
   Check,
   ChevronLeft,
   ChevronRight,
+  CreditCard,
   FileSpreadsheet,
   FileText,
   Image as ImageIcon,
   Info,
+  Landmark,
   Loader2,
   ShieldAlert,
   Sparkles,
@@ -32,8 +34,10 @@ import {
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
+  computePendingReconciliationSummary,
   computeStatementBalance,
   detectStatementFileKind,
+  filterPendingForReconciliation,
   formatBRL,
   formatCompetenciaLabel,
   formatDateBR,
@@ -43,8 +47,12 @@ import {
   parseBankStatementText,
   parseOfxStatement,
   roundCents,
+  type ReconciliationDocType,
 } from '../utils/finance';
-import { buildSampleBankStatementCSV } from '../utils/seedData';
+import {
+  buildSampleAccountStatementCSV,
+  buildSampleCardInvoiceCSV,
+} from '../utils/seedData';
 import { extractStatementWithAI, reconcileStatementWithAI } from '../lib/aiClient';
 import { BankAnalysisAlertPanel } from './BankAnalysisAlertPanel';
 
@@ -147,13 +155,58 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   const [editableOnlyItems, setEditableOnlyItems] = useState<EditableStatementOnlyItem[]>([]);
   const defaultCard = useMemo(() => getDefaultCreditCard(creditCards), [creditCards]);
 
-  const pendingForMonth = useMemo(
-    () =>
-      lancamentos.filter(
-        (l) => l.competencia === competencia && l.conciliado === 'pendente'
-      ),
-    [lancamentos, competencia]
+  const [docType, setDocType] = useState<ReconciliationDocType>('conta');
+  const [selectedCardId, setSelectedCardId] = useState<string>(
+    () => defaultCard?.id || creditCards[0]?.id || ''
   );
+
+  useEffect(() => {
+    if (creditCards.length === 0) {
+      if (selectedCardId) setSelectedCardId('');
+      return;
+    }
+    if (!selectedCardId || !creditCards.some((c) => c.id === selectedCardId)) {
+      setSelectedCardId(defaultCard?.id || creditCards[0].id);
+    }
+  }, [creditCards, defaultCard, selectedCardId]);
+
+  const selectedCard = useMemo(
+    () => creditCards.find((c) => c.id === selectedCardId) || defaultCard || null,
+    [creditCards, selectedCardId, defaultCard]
+  );
+
+  const originSummary = useMemo(
+    () => computePendingReconciliationSummary(lancamentos, competencia, creditCards),
+    [lancamentos, competencia, creditCards]
+  );
+
+  const pendingForTarget = useMemo(
+    () =>
+      filterPendingForReconciliation(lancamentos, competencia, {
+        docType,
+        cardId: selectedCard?.id,
+        creditCards,
+      }),
+    [lancamentos, competencia, docType, selectedCard, creditCards]
+  );
+
+  const activeOriginLabel =
+    docType === 'conta'
+      ? 'Conta'
+      : selectedCard
+      ? `Fatura ${selectedCard.nome}`
+      : 'Fatura de Cartão';
+
+  const handleSelectOrigin = (nextDocType: ReconciliationDocType, nextCardId?: string) => {
+    setDocType(nextDocType);
+    if (nextDocType === 'cartao' && nextCardId) {
+      setSelectedCardId(nextCardId);
+    } else if (nextDocType === 'cartao' && !selectedCardId && (defaultCard || creditCards[0])) {
+      setSelectedCardId(defaultCard?.id || creditCards[0].id);
+    }
+    setResult(null);
+    setError(null);
+  };
 
   const localParsedLines = useMemo(() => {
     const year = Number(competencia.split('-')[0]) || new Date().getFullYear();
@@ -343,15 +396,24 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   };
 
   const handleLoadSample = () => {
+    const sampleSlug =
+      docType === 'conta'
+        ? `extrato_conta_${competencia}.csv`
+        : `fatura_${(selectedCard?.nome || 'cartao').toLowerCase().replace(/\s+/g, '_')}_${competencia}.csv`;
+    const sampleCsv =
+      docType === 'conta'
+        ? buildSampleAccountStatementCSV(competencia)
+        : buildSampleCardInvoiceCSV(competencia, selectedCard?.nome);
+
     setUploadedMeta({
-      name: `extrato_${competencia}.csv`,
+      name: sampleSlug,
       label: 'CSV',
       kind: 'csv',
       source: 'local',
     });
     setExtractedLines(null);
     setTipoOverrides({});
-    setRawText(buildSampleBankStatementCSV(competencia));
+    setRawText(sampleCsv);
     setResult(null);
     setError(null);
   };
@@ -388,7 +450,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     try {
       const aiResult = await reconcileStatementWithAI({
         competencia,
-        pendingLancamentos: pendingForMonth,
+        pendingLancamentos: pendingForTarget,
         statementLines: linesToReconcile,
         apiKey: userApiKey,
       });
@@ -408,14 +470,29 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             : tipo === 'receita'
             ? 'Pix Recebido'
             : 'Outros';
-          const forma = item.formaPagamento || (tipo === 'receita' ? 'Pix' : 'Crédito');
-          const attachCard = tipo !== 'receita' && forma === 'Crédito' ? defaultCard : null;
+
+          let forma: FormaPagamento;
+          if (docType === 'cartao') {
+            forma = tipo === 'receita' ? 'Pix' : 'Crédito';
+          } else {
+            const suggested = item.formaPagamento;
+            forma =
+              suggested && suggested !== 'Crédito'
+                ? suggested
+                : tipo === 'receita'
+                ? 'Pix'
+                : 'Pix';
+          }
+
+          const attachCard =
+            tipo !== 'receita' && forma === 'Crédito' ? selectedCard || defaultCard : null;
+
           return {
             ...item,
             tipo,
             categoria,
             formaPagamento: forma,
-            competencia: item.competencia || competencia,
+            competencia: docType === 'cartao' ? competencia : item.competencia || competencia,
             decision: 'reconheco',
             observacao: '',
             cartaoId: attachCard?.id,
@@ -511,9 +588,9 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
   const pendingById = useMemo(() => {
     const map = new Map<string, Lancamento>();
-    for (const l of pendingForMonth) map.set(l.id, l);
+    for (const l of pendingForTarget) map.set(l.id, l);
     return map;
-  }, [pendingForMonth]);
+  }, [pendingForTarget]);
 
   const resultBalance = useMemo(() => {
     if (!result) return null;
@@ -535,46 +612,138 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   }, [result, selectedMatchIds, editableOnlyItems, pendingById]);
 
   return (
-    <div className="space-y-6">
-      <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-        <div>
-          <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
-            Conciliação de Extrato
-          </h1>
-          <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-            Envie PDF, CSV, OFX, print ou cole o extrato para cruzar entradas e custos com{' '}
-            {pendingForMonth.length}{' '}
-            {pendingForMonth.length === 1 ? 'pendente' : 'pendentes'} em{' '}
-            {formatCompetenciaLabel(competencia)}
-          </p>
+    <div className="space-y-5">
+      <div className="space-y-3">
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
+              Conciliação de Extrato
+            </h1>
+            <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
+              {originSummary.totalPending}{' '}
+              {originSummary.totalPending === 1 ? 'lançamento pendente' : 'lançamentos pendentes'}{' '}
+              em {formatCompetenciaLabel(competencia)} · selecione a conta ou o cartão para cruzar
+            </p>
+          </div>
+
+          <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start">
+            <button
+              type="button"
+              onClick={() => {
+                onChangeCompetencia(addMonthsToCompetencia(competencia, -1));
+                setResult(null);
+              }}
+              aria-label="Mês anterior"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <ChevronLeft className="h-4 w-4" />
+            </button>
+            <span className="min-w-[136px] px-2 text-center text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
+              {formatCompetenciaLabel(competencia)}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onChangeCompetencia(addMonthsToCompetencia(competencia, 1));
+                setResult(null);
+              }}
+              aria-label="Próximo mês"
+              className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            >
+              <ChevronRight className="h-4 w-4" />
+            </button>
+          </div>
         </div>
 
-        <div className="inline-flex items-center rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 p-1 self-start">
+        {/* Pending Summary Chips by Origin (Conta + each Registered Credit Card) */}
+        <div
+          data-testid="pending-origin-chips"
+          role="group"
+          aria-label="Pendências do mês por origem"
+          className="flex flex-wrap items-center gap-2"
+        >
           <button
             type="button"
-            onClick={() => {
-              onChangeCompetencia(addMonthsToCompetencia(competencia, -1));
-              setResult(null);
-            }}
-            aria-label="Mês anterior"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
+            data-testid="origin-chip-conta"
+            aria-pressed={docType === 'conta'}
+            onClick={() => handleSelectOrigin('conta')}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+              docType === 'conta'
+                ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+            }`}
           >
-            <ChevronLeft className="h-4 w-4" />
+            <Landmark className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+            <span>Conta (Pix/Débito/Receitas)</span>
+            <span className="text-slate-400 dark:text-slate-500">·</span>
+            <span
+              className={`font-mono tabular-nums ${
+                originSummary.contaCount > 0
+                  ? docType === 'conta'
+                    ? 'text-teal-800 dark:text-teal-300 font-semibold'
+                    : 'text-slate-900 dark:text-white font-semibold'
+                  : 'text-slate-400 dark:text-slate-500'
+              }`}
+            >
+              {originSummary.contaCount}{' '}
+              {originSummary.contaCount === 1 ? 'pendente' : 'pendentes'}
+            </span>
           </button>
-          <span className="min-w-[136px] px-2 text-center text-sm font-semibold text-slate-900 dark:text-slate-100 whitespace-nowrap">
-            {formatCompetenciaLabel(competencia)}
-          </span>
-          <button
-            type="button"
-            onClick={() => {
-              onChangeCompetencia(addMonthsToCompetencia(competencia, 1));
-              setResult(null);
-            }}
-            aria-label="Próximo mês"
-            className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800"
-          >
-            <ChevronRight className="h-4 w-4" />
-          </button>
+
+          {originSummary.cards.map(({ card, count }) => {
+            const isSelected = docType === 'cartao' && selectedCard?.id === card.id;
+            return (
+              <button
+                key={card.id}
+                type="button"
+                data-testid={`origin-chip-card-${card.id}`}
+                aria-pressed={isSelected}
+                onClick={() => handleSelectOrigin('cartao', card.id)}
+                className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                  isSelected
+                    ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                }`}
+              >
+                <CreditCard className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                <span>{card.nome}</span>
+                <span className="text-slate-400 dark:text-slate-500">·</span>
+                <span
+                  className={`font-mono tabular-nums ${
+                    count > 0
+                      ? isSelected
+                        ? 'text-teal-800 dark:text-teal-300 font-semibold'
+                        : 'text-slate-900 dark:text-white font-semibold'
+                      : 'text-slate-400 dark:text-slate-500'
+                  }`}
+                >
+                  {count} {count === 1 ? 'pendente' : 'pendentes'}
+                </span>
+              </button>
+            );
+          })}
+
+          {originSummary.cards.length === 0 && originSummary.unassignedCreditCount > 0 && (
+            <button
+              type="button"
+              data-testid="origin-chip-card-unassigned"
+              aria-pressed={docType === 'cartao'}
+              onClick={() => handleSelectOrigin('cartao')}
+              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                docType === 'cartao'
+                  ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+              }`}
+            >
+              <CreditCard className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+              <span>Crédito</span>
+              <span className="text-slate-400 dark:text-slate-500">·</span>
+              <span className="font-mono font-semibold tabular-nums">
+                {originSummary.unassignedCreditCount}{' '}
+                {originSummary.unassignedCreditCount === 1 ? 'pendente' : 'pendentes'}
+              </span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -604,13 +773,20 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
       {/* Statement Input Section */}
       <section className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
               Importar extrato bancário ou fatura
             </h2>
-            <p className="text-xs text-slate-500 dark:text-slate-400">
-              Identifica automaticamente entradas (+, Pix recebido, estorno, salário) e saídas (−, compras) para calcular o balanço
+            <p
+              data-testid="import-target-subtitle"
+              className="mt-0.5 text-xs text-slate-500 dark:text-slate-400"
+            >
+              {docType === 'conta'
+                ? 'Cruza entradas (salário, Pix recebido) e saídas à vista (Pix, débito, boletos) do mês'
+                : `Cruza exclusivamente lançamentos no crédito${
+                    selectedCard ? ` do cartão ${selectedCard.nome}` : ''
+                  } na fatura de ${formatCompetenciaLabel(competencia)}`}
             </p>
           </div>
 
@@ -623,6 +799,103 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             <FileSpreadsheet className="h-3.5 w-3.5" aria-hidden="true" />
             <span>Carregar exemplo</span>
           </button>
+        </div>
+
+        {/* Document Type Segmented Selector + Credit Card Selector */}
+        <div className="space-y-2.5">
+          <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
+            <div
+              role="group"
+              aria-label="Tipo de documento para conciliação"
+              className="inline-grid grid-cols-2 sm:inline-flex rounded-xl border border-slate-200 dark:border-slate-800 bg-slate-100/80 dark:bg-slate-950 p-1 w-full sm:w-auto"
+            >
+              <button
+                type="button"
+                data-testid="doc-type-conta"
+                aria-pressed={docType === 'conta'}
+                onClick={() => handleSelectOrigin('conta')}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                  docType === 'conta'
+                    ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <Landmark className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Extrato da Conta</span>
+              </button>
+              <button
+                type="button"
+                data-testid="doc-type-cartao"
+                aria-pressed={docType === 'cartao'}
+                onClick={() => handleSelectOrigin('cartao', selectedCard?.id)}
+                className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                  docType === 'cartao'
+                    ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-200'
+                }`}
+              >
+                <CreditCard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <span>Fatura de Cartão</span>
+              </button>
+            </div>
+
+            {docType === 'cartao' && (
+              <div className="flex items-center gap-2 w-full sm:w-auto">
+                {creditCards.length > 0 ? (
+                  <>
+                    <label
+                      htmlFor="reconcile-card-select"
+                      className="text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0"
+                    >
+                      Cartão:
+                    </label>
+                    <select
+                      id="reconcile-card-select"
+                      data-testid="reconcile-card-select"
+                      value={selectedCard?.id || ''}
+                      onChange={(e) => {
+                        setSelectedCardId(e.target.value);
+                        setResult(null);
+                        setError(null);
+                      }}
+                      className="flex-1 sm:flex-none sm:min-w-[180px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[40px]"
+                    >
+                      {creditCards.map((card) => {
+                        const cardPending =
+                          originSummary.cards.find((c) => c.card.id === card.id)?.count ?? 0;
+                        return (
+                          <option key={card.id} value={card.id}>
+                            {card.nome} ({cardPending}{' '}
+                            {cardPending === 1 ? 'pendente' : 'pendentes'})
+                          </option>
+                        );
+                      })}
+                    </select>
+                  </>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={onNavigateSettings}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-amber-200 dark:border-amber-800/80 bg-amber-50/70 dark:bg-amber-950/30 px-3 py-2 text-xs font-medium text-amber-900 dark:text-amber-200 hover:bg-amber-100/70 min-h-[40px]"
+                  >
+                    <span>Nenhum cartão cadastrado · Cadastrar em Configurações</span>
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+
+          {docType === 'cartao' && (
+            <p
+              data-testid="card-caixa-note"
+              className="flex items-start gap-2 rounded-xl bg-slate-50 dark:bg-slate-950/70 border border-slate-200/80 dark:border-slate-800 px-3 py-2 text-[11px] leading-relaxed text-slate-600 dark:text-slate-400"
+            >
+              <Info className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <span>
+                Faturas sempre cruzam pelo mês de vencimento (Caixa). Ao conciliar, o status é atualizado em todo o app.
+              </span>
+            </p>
+          )}
         </div>
 
         {/* Multi-format Drag & Drop Upload Zone */}
@@ -923,18 +1196,30 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
         )}
 
         <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
-          <p className="text-xs text-slate-500 dark:text-slate-400 tabular-nums">
+          <p
+            data-testid="target-pending-footer"
+            className="text-xs text-slate-500 dark:text-slate-400 tabular-nums"
+          >
             {parsedLines.length > 0
               ? `${parsedLines.length} ${
                   parsedLines.length === 1 ? 'linha identificada' : 'linhas identificadas'
-                } (${statementBalance.entradasCount} entradas · ${statementBalance.saidasCount} saídas) · ${pendingForMonth.length} pendentes no mês`
+                } (${statementBalance.entradasCount} entradas · ${statementBalance.saidasCount} saídas) · ${
+                  pendingForTarget.length
+                } ${
+                  pendingForTarget.length === 1 ? 'pendente' : 'pendentes'
+                } em ${activeOriginLabel}`
               : hasUnparsedFreeText
-              ? 'Texto livre pronto para leitura com Gemini'
-              : 'Envie um arquivo ou cole linhas do extrato para começar'}
+              ? `Texto livre pronto para leitura com Gemini · ${pendingForTarget.length} ${
+                  pendingForTarget.length === 1 ? 'pendente' : 'pendentes'
+                } em ${activeOriginLabel}`
+              : `${pendingForTarget.length} ${
+                  pendingForTarget.length === 1 ? 'pendente' : 'pendentes'
+                } em ${activeOriginLabel} · envie um arquivo ou cole linhas para começar`}
           </p>
 
           <button
             type="button"
+            data-testid="run-reconciliation-btn"
             disabled={loading || extracting || (parsedLines.length === 0 && !hasUnparsedFreeText)}
             onClick={handleRunAIReconciliation}
             className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-700 px-5 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50 transition-colors min-h-[44px] whitespace-nowrap"
@@ -949,6 +1234,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 ? 'Lendo com Gemini...'
                 : loading
                 ? 'Cruzando com Gemini...'
+                : docType === 'cartao'
+                ? 'Cruzar fatura com IA'
                 : 'Cruzar extrato com IA'}
             </span>
           </button>
@@ -1003,7 +1290,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
             {result.matched.length === 0 ? (
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Nenhuma correspondência automática encontrada com os pendentes deste mês.
+                Nenhuma correspondência automática encontrada com os pendentes de {activeOriginLabel} neste mês.
               </p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1342,7 +1629,9 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                             onChange={(e) => {
                               const nextForma = e.target.value as FormaPagamento;
                               const card =
-                                !isRec && nextForma === 'Crédito' ? defaultCard : null;
+                                !isRec && nextForma === 'Crédito'
+                                  ? selectedCard || defaultCard
+                                  : null;
                               updateItem({
                                 formaPagamento: nextForma,
                                 cartaoId: card?.id,
@@ -1373,7 +1662,9 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                               onChange={(e) => {
                                 const nextForma = e.target.value as FormaPagamento;
                                 const card =
-                                  nextForma === 'Crédito' ? defaultCard : null;
+                                  nextForma === 'Crédito'
+                                    ? selectedCard || defaultCard
+                                    : null;
                                 updateItem({
                                   formaPagamento: nextForma,
                                   cartaoId: card?.id,

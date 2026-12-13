@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   addMonthsToCompetencia,
   applyCardBillingToDraft,
+  buildBankDisputeMessage,
   calculateCompetenciaForLancamento,
   calculateCreditCardCompetencia,
   computeCategoryVariation,
@@ -10,11 +11,13 @@ import {
   computeDashboardMetrics,
   computeMonthlyEvolution,
   computePaymentMethodBreakdown,
+  computePendingReconciliationSummary,
   computeStatementBalance,
   detectStatementFileKind,
   expandInstallments,
   extractInstallmentTag,
   filterLancamentos,
+  filterPendingForReconciliation,
   formatCompetenciaLabel,
   getAvailableCompetencias,
   getLancamentoPeriodMonth,
@@ -992,6 +995,221 @@ test('detectStatementFileKind and extractInstallmentTag classify all supported f
   assert.equal(extractInstallmentTag('AMAZON BR 3/10'), '3/10');
   assert.equal(extractInstallmentTag('12/12 MERCADO'), undefined);
 });
+
+test('filterPendingForReconciliation and computePendingReconciliationSummary separate Conta vs Fatura de Cartão by Caixa competence', () => {
+  const cards = [
+    { id: 'c_c6', nome: 'C6 Black', diaFechamento: 25, diaVencimento: 5, padrao: true },
+    { id: 'c_xp', nome: 'XP', diaFechamento: 15, diaVencimento: 22, padrao: false },
+  ];
+
+  const items = [
+    // Account income (Pix) in 2026-12
+    {
+      id: 'acc_rec',
+      tipo: 'receita' as const,
+      dataCompra: '2026-12-09',
+      competencia: '2026-12',
+      estabelecimento: 'Cliente Pix',
+      detalhe: 'Freela',
+      categoria: 'Pix Recebido',
+      subcategoria: 'Freelance',
+      formaPagamento: 'Pix' as const,
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 650,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-09T10:00:00.000Z',
+    },
+    // Account expense (Débito) in 2026-12
+    {
+      id: 'acc_deb',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-10',
+      competencia: '2026-12',
+      estabelecimento: 'Padaria Central',
+      detalhe: 'Café',
+      categoria: 'Alimentação',
+      subcategoria: 'Padaria',
+      formaPagamento: 'Débito' as const,
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 32,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-10T08:00:00.000Z',
+    },
+    // C6 Black purchase bought in Nov/2026 (Consumo 2026-11), due in Dec/2026 invoice (Caixa 2026-12)
+    {
+      id: 'cc_c6_nov_due_dec',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-11-28',
+      competencia: '2026-12',
+      estabelecimento: 'Mercado Livre',
+      detalhe: 'Teclado',
+      categoria: 'Compras',
+      subcategoria: 'Eletrônicos',
+      formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 240,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-11-28T14:00:00.000Z',
+    },
+    // Legacy credit item without cartaoId/cartaoNome -> falls back to default card (C6 Black)
+    {
+      id: 'cc_legacy',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-02',
+      competencia: '2026-12',
+      estabelecimento: 'Spotify',
+      detalhe: 'Assinatura',
+      categoria: 'Streaming',
+      subcategoria: 'Música',
+      formaPagamento: 'Crédito' as const,
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 27.9,
+      recorrente: true,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-02T09:00:00.000Z',
+    },
+    // XP purchase matched by normalized cartaoNome only (no cartaoId)
+    {
+      id: 'cc_xp_1',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-04',
+      competencia: '2026-12',
+      estabelecimento: 'Restaurante XP',
+      detalhe: 'Almoço',
+      categoria: 'Alimentação',
+      subcategoria: 'Restaurantes',
+      formaPagamento: 'Crédito' as const,
+      cartaoNome: 'xp',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 89.9,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-04T12:30:00.000Z',
+    },
+    // C6 Black purchase bought in Dec/2026 but due in Jan/2027 (must NOT appear in Dec/2026 invoice!)
+    {
+      id: 'cc_c6_due_jan',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-27',
+      competencia: '2027-01',
+      estabelecimento: 'Uber',
+      detalhe: 'Aeroporto',
+      categoria: 'Transporte',
+      subcategoria: 'App de Mobilidade',
+      formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 75,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-27T18:00:00.000Z',
+    },
+    // Already reconciled item (must NOT count as pending)
+    {
+      id: 'cc_c6_done',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-03',
+      competencia: '2026-12',
+      estabelecimento: 'Netflix',
+      detalhe: 'Plano',
+      categoria: 'Streaming',
+      subcategoria: 'Vídeo',
+      formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 55.9,
+      recorrente: true,
+      conciliado: 'conciliado' as const,
+      criadoEm: '2026-12-03T09:00:00.000Z',
+    },
+  ];
+
+  const summary = computePendingReconciliationSummary(items, '2026-12', cards);
+  assert.equal(summary.totalPending, 5);
+  assert.equal(summary.contaCount, 2);
+  assert.deepEqual(
+    summary.cards.map((c) => ({ nome: c.card.nome, count: c.count })),
+    [
+      { nome: 'C6 Black', count: 2 },
+      { nome: 'XP', count: 1 },
+    ]
+  );
+
+  // Conta filter returns ONLY Pix/Débito/Receitas, never Crédito
+  const contaPending = filterPendingForReconciliation(items, '2026-12', {
+    docType: 'conta',
+    creditCards: cards,
+  });
+  assert.deepEqual(
+    contaPending.map((i) => i.id),
+    ['acc_rec', 'acc_deb']
+  );
+
+  // C6 Black filter returns ONLY C6 Black (including Nov purchase due in Dec Caixa + legacy fallback)
+  const c6Pending = filterPendingForReconciliation(items, '2026-12', {
+    docType: 'cartao',
+    cardId: 'c_c6',
+    creditCards: cards,
+  });
+  assert.deepEqual(
+    c6Pending.map((i) => i.id),
+    ['cc_c6_nov_due_dec', 'cc_legacy']
+  );
+
+  // XP filter returns ONLY XP item
+  const xpPending = filterPendingForReconciliation(items, '2026-12', {
+    docType: 'cartao',
+    cardId: 'c_xp',
+    creditCards: cards,
+  });
+  assert.deepEqual(
+    xpPending.map((i) => i.id),
+    ['cc_xp_1']
+  );
+
+  // Demo seed summary sanity check
+  const demoCards = buildDemoSeedCreditCards();
+  const demoItems = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
+  const demoSummary = computePendingReconciliationSummary(demoItems, '2026-12', demoCards);
+  assert.equal(demoSummary.contaCount, 4);
+  assert.deepEqual(
+    demoSummary.cards.map((c) => ({ nome: c.card.nome, count: c.count })),
+    [
+      { nome: 'Nubank', count: 2 },
+      { nome: 'Itaú', count: 1 },
+    ]
+  );
+
+  // Bank dispute message formatting
+  const disputeMsg = buildBankDisputeMessage({
+    dataCompra: '2026-12-10',
+    valor: 189.9,
+    descricaoExtrato: 'COBRANCA DESCONHECIDA *XYZ',
+    estabelecimento: 'COBRANCA DESCONHECIDA *XYZ',
+    formaPagamento: 'Crédito',
+    cartaoNome: 'C6 Black',
+    observacao: 'Protocolo #1234',
+  });
+  assert.ok(disputeMsg.includes('COBRANCA DESCONHECIDA *XYZ'));
+  assert.ok(disputeMsg.includes('10/12/2026'));
+  assert.ok(disputeMsg.includes('cartão C6 Black'));
+  assert.ok(disputeMsg.includes('Protocolo #1234'));
+});
+
 
 
 

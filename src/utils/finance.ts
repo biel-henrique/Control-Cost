@@ -1877,3 +1877,154 @@ export function filterLancamentos(
       return b.criadoEm.localeCompare(a.criadoEm);
     });
 }
+
+export type ReconciliationDocType = 'conta' | 'cartao';
+
+export interface PendingCardOriginSummary {
+  card: CreditCardConfig;
+  count: number;
+}
+
+export interface PendingReconciliationOriginSummary {
+  contaCount: number;
+  cards: PendingCardOriginSummary[];
+  unassignedCreditCount: number;
+  totalPending: number;
+}
+
+/**
+ * Returns true if the lancamento belongs to the checking account statement
+ * (Pix, Débito, Dinheiro, Boleto, Transferência, or any Receita — excluding Crédito expenses).
+ */
+export function isAccountReconciliationItem(
+  item: Pick<Lancamento, 'tipo' | 'formaPagamento'>
+): boolean {
+  if (item.tipo === 'receita') return true;
+  return item.formaPagamento !== 'Crédito';
+}
+
+/**
+ * Matches a credit card expense to a specific registered CreditCardConfig.
+ * Supports matching by cartaoId, normalized cartaoNome, or falling back to the
+ * default card for legacy credit entries without card metadata.
+ */
+export function isCreditCardReconciliationItem(
+  item: Pick<Lancamento, 'tipo' | 'formaPagamento' | 'cartaoId' | 'cartaoNome'>,
+  card: CreditCardConfig,
+  allCards: CreditCardConfig[] = []
+): boolean {
+  if (item.tipo === 'receita' || item.formaPagamento !== 'Crédito') {
+    return false;
+  }
+
+  if (item.cartaoId) {
+    if (item.cartaoId === card.id) return true;
+    if (allCards.some((c) => c.id === item.cartaoId)) return false;
+  }
+
+  if (item.cartaoNome && item.cartaoNome.trim()) {
+    const itemCardNorm = normalizeSearchToken(item.cartaoNome);
+    const targetNorm = normalizeSearchToken(card.nome);
+    if (itemCardNorm === targetNorm) return true;
+    if (allCards.some((c) => normalizeSearchToken(c.nome) === itemCardNorm)) {
+      return false;
+    }
+  }
+
+  // Legacy credit purchase without a matching registered card falls back to the default card
+  const defaultCard = getDefaultCreditCard(allCards);
+  return Boolean(defaultCard && defaultCard.id === card.id);
+}
+
+/**
+ * Filters pending lancamentos for reconciliation scoped strictly to the selected target:
+ * - 'conta': non-credit expenses + all receitas in `competencia`.
+ * - 'cartao': credit expenses of the selected card whose Caixa invoice competence equals `competencia`.
+ */
+export function filterPendingForReconciliation(
+  lancamentos: Lancamento[],
+  competencia: string,
+  options: {
+    docType: ReconciliationDocType;
+    cardId?: string;
+    creditCards: CreditCardConfig[];
+  }
+): Lancamento[] {
+  const monthPending = lancamentos.filter(
+    (l) => l.competencia === competencia && l.conciliado === 'pendente'
+  );
+
+  if (options.docType === 'conta') {
+    return monthPending.filter((l) => isAccountReconciliationItem(l));
+  }
+
+  const targetCard =
+    (options.cardId && options.creditCards.find((c) => c.id === options.cardId)) ||
+    getDefaultCreditCard(options.creditCards);
+
+  if (!targetCard) {
+    return monthPending.filter((l) => l.tipo !== 'receita' && l.formaPagamento === 'Crédito');
+  }
+
+  return monthPending.filter((l) =>
+    isCreditCardReconciliationItem(l, targetCard, options.creditCards)
+  );
+}
+
+/**
+ * Computes pending counts for the selected month separated by origin:
+ * one count for Conta (Pix/Débito/Receitas) and one count per registered Credit Card.
+ */
+export function computePendingReconciliationSummary(
+  lancamentos: Lancamento[],
+  competencia: string,
+  creditCards: CreditCardConfig[]
+): PendingReconciliationOriginSummary {
+  const monthPending = lancamentos.filter(
+    (l) => l.competencia === competencia && l.conciliado === 'pendente'
+  );
+
+  const contaCount = monthPending.filter((l) => isAccountReconciliationItem(l)).length;
+  const cards: PendingCardOriginSummary[] = creditCards.map((card) => ({
+    card,
+    count: monthPending.filter((l) => isCreditCardReconciliationItem(l, card, creditCards)).length,
+  }));
+
+  const assignedCreditCount = cards.reduce((sum, entry) => sum + entry.count, 0);
+  const totalCreditPending = monthPending.filter(
+    (l) => l.tipo !== 'receita' && l.formaPagamento === 'Crédito'
+  ).length;
+  const unassignedCreditCount = Math.max(0, totalCreditPending - assignedCreditCount);
+
+  return {
+    contaCount,
+    cards,
+    unassignedCreditCount,
+    totalPending: monthPending.length,
+  };
+}
+
+/**
+ * Builds a clean, ready-to-paste bank dispute message in pt-BR for items under analysis.
+ */
+export function buildBankDisputeMessage(
+  item: Pick<
+    Lancamento,
+    'dataCompra' | 'valor' | 'descricaoExtrato' | 'estabelecimento' | 'formaPagamento' | 'cartaoNome' | 'observacao'
+  >
+): string {
+  const origem =
+    item.formaPagamento === 'Crédito' && item.cartaoNome
+      ? `cartão ${item.cartaoNome}`
+      : item.formaPagamento;
+  const descricao = item.descricaoExtrato || item.estabelecimento;
+  const parts = [
+    `Olá, não reconheço o lançamento "${descricao}" no valor de ${formatBRL(item.valor)}, registrado em ${formatDateBR(item.dataCompra)} (${origem}).`,
+    'Solicito a contestação e análise para estorno.',
+  ];
+  if (item.observacao && item.observacao.trim()) {
+    parts.push(`Referência: ${item.observacao.trim()}.`);
+  }
+  return parts.join(' ');
+}
+
