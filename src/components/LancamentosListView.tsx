@@ -18,12 +18,14 @@ import {
   getCategoriesForTipo,
   getSubcategoriesFor,
   type ConciliacaoStatus,
+  type CreditCardConfig,
   type FormaPagamento,
   type Lancamento,
   type TipoLancamento,
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
+  calculateCompetenciaForLancamento,
   computeStatementBalance,
   filterLancamentos,
   formatBRL,
@@ -36,6 +38,7 @@ import {
 interface LancamentosListViewProps {
   lancamentos: Lancamento[];
   competencia: string;
+  creditCards?: CreditCardConfig[];
   onChangeCompetencia: (comp: string) => void;
   onUpdate: (id: string, patch: Partial<Omit<Lancamento, 'id'>>) => Promise<void>;
   onDelete: (id: string) => Promise<void>;
@@ -66,6 +69,7 @@ const STATUS_META: Record<
 export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
   lancamentos,
   competencia,
+  creditCards = [],
   onChangeCompetencia,
   onUpdate,
   onDelete,
@@ -399,6 +403,16 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                         </td>
                         <td className="py-3.5 px-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums">
                           <span>{item.formaPagamento}</span>
+                          {item.formaPagamento === 'Crédito' && item.cartaoNome && (
+                            <>
+                              <span className="mx-1 text-slate-400" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="font-medium text-slate-800 dark:text-slate-200">
+                                {item.cartaoNome}
+                              </span>
+                            </>
+                          )}
                           {item.totalParcelas > 1 && (
                             <>
                               <span className="mx-1 text-slate-400" aria-hidden="true">
@@ -502,6 +516,14 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                       <span>{item.categoria}</span>
                       <span className="mx-1" aria-hidden="true">·</span>
                       <span>{item.formaPagamento}</span>
+                      {item.formaPagamento === 'Crédito' && item.cartaoNome && (
+                        <>
+                          <span className="mx-1" aria-hidden="true">·</span>
+                          <span className="font-medium text-slate-700 dark:text-slate-300">
+                            {item.cartaoNome}
+                          </span>
+                        </>
+                      )}
                       {item.totalParcelas > 1 && (
                         <>
                           <span className="mx-1" aria-hidden="true">·</span>
@@ -755,12 +777,28 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                   <select
                     id="edit-pagamento"
                     value={editingItem.formaPagamento}
-                    onChange={(e) =>
+                    onChange={(e) => {
+                      const nextForma = e.target.value as FormaPagamento;
+                      const card =
+                        nextForma === 'Crédito' && editingItem.tipo !== 'receita'
+                          ? creditCards.find((c) => c.id === editingItem.cartaoId) ||
+                            creditCards.find((c) => c.padrao) ||
+                            creditCards[0] ||
+                            null
+                          : null;
                       setEditingItem({
                         ...editingItem,
-                        formaPagamento: e.target.value as FormaPagamento,
-                      })
-                    }
+                        formaPagamento: nextForma,
+                        cartaoId: card?.id,
+                        cartaoNome: card?.nome,
+                        competencia: calculateCompetenciaForLancamento({
+                          dataCompra: editingItem.dataCompra,
+                          formaPagamento: nextForma,
+                          tipo: editingItem.tipo,
+                          card,
+                        }),
+                      });
+                    }}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
                   >
                     {FORMAS_PAGAMENTO.map((fp) => (
@@ -770,6 +808,42 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     ))}
                   </select>
                 </div>
+                {editingItem.tipo !== 'receita' &&
+                  editingItem.formaPagamento === 'Crédito' &&
+                  creditCards.length > 0 && (
+                    <div>
+                      <label htmlFor="edit-cartao" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Cartão de crédito
+                      </label>
+                      <select
+                        id="edit-cartao"
+                        value={editingItem.cartaoId || ''}
+                        onChange={(e) => {
+                          const card = creditCards.find((c) => c.id === e.target.value) || null;
+                          setEditingItem({
+                            ...editingItem,
+                            cartaoId: card?.id,
+                            cartaoNome: card?.nome,
+                            competencia: calculateCompetenciaForLancamento({
+                              dataCompra: editingItem.dataCompra,
+                              formaPagamento: 'Crédito',
+                              tipo: editingItem.tipo,
+                              card,
+                            }),
+                          });
+                        }}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                      >
+                        <option value="">Sem cartão</option>
+                        {creditCards.map((c) => (
+                          <option key={c.id} value={c.id}>
+                            {c.nome} (fecha {String(c.diaFechamento).padStart(2, '0')} / vence{' '}
+                            {String(c.diaVencimento).padStart(2, '0')})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
                 <div>
                   <label htmlFor="edit-status" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
                     Conciliação

@@ -2,15 +2,21 @@ import React, { useState } from 'react';
 import {
   Check,
   Copy,
+  CreditCard,
   Eye,
   EyeOff,
   KeyRound,
   LogOut,
   Moon,
+  Pencil,
+  Plus,
   Shield,
+  Star,
   Sun,
   Trash2,
 } from 'lucide-react';
+import type { CreditCardConfig } from '../types/finance';
+import { normalizeCreditCards, validateCreditCard } from '../utils/finance';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsUserInfo {
@@ -25,6 +31,8 @@ interface SettingsViewProps {
   user: SettingsUserInfo;
   savedApiKey: string;
   apiKeyUpdatedAt: string;
+  creditCards: CreditCardConfig[];
+  onSaveCreditCards: (cards: CreditCardConfig[]) => Promise<void>;
   theme: 'light' | 'dark';
   onToggleTheme: (theme: 'light' | 'dark') => void;
   onSaveApiKey: (key: string) => Promise<void>;
@@ -46,6 +54,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
   savedApiKey,
   apiKeyUpdatedAt,
+  creditCards,
+  onSaveCreditCards,
   theme,
   onToggleTheme,
   onSaveApiKey,
@@ -60,6 +70,143 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [keyError, setKeyError] = useState<string | null>(null);
   const [copiedRules, setCopiedRules] = useState(false);
   const [avatarBroken, setAvatarBroken] = useState(false);
+
+  // Credit Cards CRUD state
+  const [cardFormOpen, setCardFormOpen] = useState(false);
+  const [editingCardId, setEditingCardId] = useState<string | null>(null);
+  const [cardNome, setCardNome] = useState('');
+  const [cardFechamento, setCardFechamento] = useState('25');
+  const [cardVencimento, setCardVencimento] = useState('5');
+  const [cardPadrao, setCardPadrao] = useState(false);
+  const [savingCards, setSavingCards] = useState(false);
+  const [cardStatus, setCardStatus] = useState<string | null>(null);
+  const [cardErrors, setCardErrors] = useState<string[]>([]);
+
+  const resetCardForm = () => {
+    setCardFormOpen(false);
+    setEditingCardId(null);
+    setCardNome('');
+    setCardFechamento('25');
+    setCardVencimento('5');
+    setCardPadrao(creditCards.length === 0);
+    setCardErrors([]);
+  };
+
+  const openNewCardForm = () => {
+    setEditingCardId(null);
+    setCardNome('');
+    setCardFechamento('25');
+    setCardVencimento('5');
+    setCardPadrao(creditCards.length === 0);
+    setCardErrors([]);
+    setCardStatus(null);
+    setCardFormOpen(true);
+  };
+
+  const openEditCardForm = (card: CreditCardConfig) => {
+    setEditingCardId(card.id);
+    setCardNome(card.nome);
+    setCardFechamento(String(card.diaFechamento));
+    setCardVencimento(String(card.diaVencimento));
+    setCardPadrao(card.padrao);
+    setCardErrors([]);
+    setCardStatus(null);
+    setCardFormOpen(true);
+  };
+
+  const handleSaveCard = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const fech = Number(cardFechamento);
+    const venc = Number(cardVencimento);
+    const errors = validateCreditCard(
+      { nome: cardNome, diaFechamento: fech, diaVencimento: venc },
+      creditCards,
+      editingCardId || undefined
+    );
+    if (errors.length > 0) {
+      setCardErrors(errors);
+      return;
+    }
+
+    setSavingCards(true);
+    setCardErrors([]);
+    setCardStatus(null);
+    try {
+      const targetId = editingCardId || `card_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const updatedList = editingCardId
+        ? creditCards.map((c) =>
+            c.id === editingCardId
+              ? {
+                  ...c,
+                  nome: cardNome.trim(),
+                  diaFechamento: fech,
+                  diaVencimento: venc,
+                  padrao: cardPadrao,
+                }
+              : c
+          )
+        : [
+            ...creditCards,
+            {
+              id: targetId,
+              nome: cardNome.trim(),
+              diaFechamento: fech,
+              diaVencimento: venc,
+              padrao: cardPadrao || creditCards.length === 0,
+            },
+          ];
+
+      const normalized = normalizeCreditCards(
+        updatedList,
+        cardPadrao ? targetId : undefined
+      );
+      await onSaveCreditCards(normalized);
+      resetCardForm();
+      setCardStatus(
+        user.isDemo
+          ? 'Cartões atualizados nesta sessão de demonstração.'
+          : `Cartões salvos com segurança em users/${user.uid}/config/cards no Firestore.`
+      );
+    } catch (err) {
+      setCardErrors([err instanceof Error ? err.message : 'Erro ao salvar cartão de crédito.']);
+    } finally {
+      setSavingCards(false);
+    }
+  };
+
+  const handleSetDefaultCard = async (cardId: string) => {
+    setSavingCards(true);
+    setCardErrors([]);
+    setCardStatus(null);
+    try {
+      const normalized = normalizeCreditCards(creditCards, cardId);
+      await onSaveCreditCards(normalized);
+      const selected = normalized.find((c) => c.id === cardId);
+      setCardStatus(selected ? `"${selected.nome}" definido como cartão padrão.` : 'Cartão padrão atualizado.');
+    } catch (err) {
+      setCardErrors([err instanceof Error ? err.message : 'Erro ao atualizar cartão padrão.']);
+    } finally {
+      setSavingCards(false);
+    }
+  };
+
+  const handleDeleteCard = async (card: CreditCardConfig) => {
+    setSavingCards(true);
+    setCardErrors([]);
+    setCardStatus(null);
+    try {
+      const remaining = normalizeCreditCards(creditCards.filter((c) => c.id !== card.id));
+      await onSaveCreditCards(remaining);
+      if (editingCardId === card.id) {
+        resetCardForm();
+      }
+      setCardStatus(`Cartão "${card.nome}" removido.`);
+    } catch (err) {
+      setCardErrors([err instanceof Error ? err.message : 'Erro ao remover cartão.']);
+    } finally {
+      setSavingCards(false);
+    }
+  };
 
   const initials = user.displayName
     .split(' ')
@@ -268,6 +415,239 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
         </form>
+      </section>
+
+      {/* Credit Cards Management (Firestore users/{uid}/config/cards) */}
+      <section
+        data-testid="settings-credit-cards"
+        className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4"
+      >
+        <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+          <div className="flex items-start gap-3">
+            <CreditCard className="h-5 w-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                Cartões de Crédito
+              </h2>
+              <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                Cadastre o dia de fechamento e vencimento para calcular automaticamente a competência das compras no crédito. Salvo em{' '}
+                <code className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                  users/{user.uid}/config/cards
+                </code>
+                .
+              </p>
+            </div>
+          </div>
+
+          {!cardFormOpen && (
+            <button
+              type="button"
+              onClick={openNewCardForm}
+              data-testid="add-credit-card-btn"
+              className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 transition-colors min-h-[40px] whitespace-nowrap shrink-0 self-start"
+            >
+              <Plus className="h-4 w-4" aria-hidden="true" />
+              <span>Adicionar cartão</span>
+            </button>
+          )}
+        </div>
+
+        {cardStatus && (
+          <div
+            role="status"
+            className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
+          >
+            {cardStatus}
+          </div>
+        )}
+
+        {cardErrors.length > 0 && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-1"
+          >
+            {cardErrors.map((err) => (
+              <p key={err}>{err}</p>
+            ))}
+          </div>
+        )}
+
+        {/* Registered Cards List */}
+        {creditCards.length === 0 && !cardFormOpen ? (
+          <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 px-4 py-6 text-center">
+            <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+              Nenhum cartão de crédito cadastrado
+            </p>
+            <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+              Cadastre seus cartões (ex.: Nubank, Itaú) para lançar compras na fatura correta automaticamente.
+            </p>
+          </div>
+        ) : (
+          creditCards.length > 0 && (
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden">
+              {creditCards.map((card) => (
+                <div
+                  key={card.id}
+                  data-testid={`credit-card-row-${card.id}`}
+                  className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 bg-slate-50/50 dark:bg-slate-950/40"
+                >
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                        {card.nome}
+                      </p>
+                      {card.padrao && (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 dark:text-teal-400">
+                          <Star className="h-3 w-3 fill-current" aria-hidden="true" />
+                          <span>Padrão</span>
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                      Fecha dia {String(card.diaFechamento).padStart(2, '0')} · Vence dia{' '}
+                      {String(card.diaVencimento).padStart(2, '0')}
+                      {card.diaVencimento < card.diaFechamento && (
+                        <span className="font-sans text-slate-400 dark:text-slate-500">
+                          {' '}
+                          (fatura vence no mês seguinte)
+                        </span>
+                      )}
+                    </p>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    {!card.padrao && (
+                      <button
+                        type="button"
+                        disabled={savingCards}
+                        onClick={() => handleSetDefaultCard(card.id)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-teal-600 hover:text-teal-700 dark:hover:text-teal-300 disabled:opacity-50 transition-colors min-h-[36px] whitespace-nowrap"
+                      >
+                        <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Definir padrão</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      disabled={savingCards}
+                      onClick={() => openEditCardForm(card)}
+                      aria-label={`Editar cartão ${card.nome}`}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                    >
+                      <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      disabled={savingCards}
+                      onClick={() => handleDeleteCard(card)}
+                      aria-label={`Remover cartão ${card.nome}`}
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-50 transition-colors"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        )}
+
+        {/* Inline Add / Edit Card Form */}
+        {cardFormOpen && (
+          <form
+            onSubmit={handleSaveCard}
+            data-testid="credit-card-form"
+            className="rounded-xl border border-teal-200/80 dark:border-teal-900/70 bg-teal-50/40 dark:bg-teal-950/20 p-4 space-y-3.5"
+          >
+            <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+              {editingCardId ? 'Editar cartão de crédito' : 'Novo cartão de crédito'}
+            </p>
+
+            <div className="grid grid-cols-1 sm:grid-cols-12 gap-3">
+              <div className="sm:col-span-6">
+                <label
+                  htmlFor="card-nome-input"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Nome do cartão
+                </label>
+                <input
+                  id="card-nome-input"
+                  type="text"
+                  value={cardNome}
+                  onChange={(e) => setCardNome(e.target.value)}
+                  placeholder="Ex.: Nubank, Itaú, Inter"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label
+                  htmlFor="card-fechamento-input"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Dia fechamento
+                </label>
+                <input
+                  id="card-fechamento-input"
+                  type="number"
+                  min={1}
+                  max={31}
+                  value={cardFechamento}
+                  onChange={(e) => setCardFechamento(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+                />
+              </div>
+
+              <div className="sm:col-span-3">
+                <label
+                  htmlFor="card-vencimento-input"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Dia vencimento
+                </label>
+                <input
+                  id="card-vencimento-input"
+                  type="number"
+                  min={1}
+                  max={31}
+                  value={cardVencimento}
+                  onChange={(e) => setCardVencimento(e.target.value)}
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 font-mono text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+                />
+              </div>
+            </div>
+
+            <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={cardPadrao}
+                onChange={(e) => setCardPadrao(e.target.checked)}
+                className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+              />
+              <span>Definir como cartão padrão para compras no crédito</span>
+            </label>
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={savingCards}
+                onClick={resetCardForm}
+                className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors min-h-[40px]"
+              >
+                Cancelar
+              </button>
+              <button
+                type="submit"
+                disabled={savingCards}
+                data-testid="save-credit-card-btn"
+                className="rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 transition-colors min-h-[40px]"
+              >
+                {savingCards ? 'Salvando...' : editingCardId ? 'Salvar alterações' : 'Salvar cartão'}
+              </button>
+            </div>
+          </form>
+        )}
       </section>
 
       {/* Appearance & PWA Install */}

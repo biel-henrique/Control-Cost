@@ -1,35 +1,54 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Calendar,
   Check,
+  CreditCard,
   Loader2,
+  Mic,
   Send,
   SlidersHorizontal,
   Sparkles,
+  Square,
   Trash2,
+  X,
 } from 'lucide-react';
 import {
   FORMAS_PAGAMENTO,
   getCategoriesForTipo,
   getSubcategoriesFor,
+  type CreditCardConfig,
   type FormaPagamento,
   type Lancamento,
   type ParsedExpenseDraft,
   type TipoLancamento,
 } from '../types/finance';
 import {
+  applyCardBillingToDraft,
+  calculateCompetenciaForLancamento,
   expandInstallments,
   formatBRL,
+  formatCompetenciaLabel,
   formatCompetenciaShort,
+  formatDateBR,
   getCurrentCompetencia,
+  getDefaultCreditCard,
   getTodayISO,
   parseBrazilianCurrency,
   validateExpenseDraft,
 } from '../utils/finance';
-import { parseExpenseWithAI } from '../lib/aiClient';
+import {
+  blobToBase64,
+  formatRecordingDuration,
+  mapMicrophoneError,
+  normalizeAudioMimeType,
+  selectSupportedAudioMimeType,
+} from '../utils/voice';
+import { parseExpenseWithAI, parseVoiceExpenseWithAI } from '../lib/aiClient';
 
 interface QuickChatEntryViewProps {
   competencia: string;
   userApiKey: string;
+  creditCards: CreditCardConfig[];
   onSaveEntries: (entries: Omit<Lancamento, 'id'>[]) => Promise<void>;
   onNavigateList: () => void;
   onNavigateSettings: () => void;
@@ -39,6 +58,8 @@ interface ChatMessage {
   id: string;
   role: 'user' | 'assistant' | 'error';
   text: string;
+  isVoice?: boolean;
+  durationLabel?: string;
 }
 
 const EXAMPLE_PROMPTS = [
@@ -48,19 +69,37 @@ const EXAMPLE_PROMPTS = [
   'Recebi 650 no Pix de freelance',
 ];
 
+const MAX_RECORDING_SECONDS = 120;
+
 function createEmptyDraft(
   defaultCompetencia: string,
+  creditCards: CreditCardConfig[],
   tipo: TipoLancamento = 'despesa'
 ): ParsedExpenseDraft {
+  const today = getTodayISO();
+  const defaultCard = tipo === 'receita' ? null : getDefaultCreditCard(creditCards);
+  const formaPagamento: FormaPagamento = tipo === 'receita' ? 'Pix' : 'Crédito';
+  const calculatedComp =
+    tipo === 'despesa' && formaPagamento === 'Crédito' && defaultCard
+      ? calculateCompetenciaForLancamento({
+          dataCompra: today,
+          formaPagamento,
+          tipo,
+          card: defaultCard,
+        })
+      : defaultCompetencia || getCurrentCompetencia();
+
   return {
     tipo,
-    dataCompra: getTodayISO(),
-    competencia: defaultCompetencia || getCurrentCompetencia(),
+    dataCompra: today,
+    competencia: calculatedComp,
     estabelecimento: '',
     detalhe: '',
     categoria: tipo === 'receita' ? 'Pix Recebido' : 'Alimentação',
     subcategoria: tipo === 'receita' ? 'Transferência Pessoal' : 'Restaurantes',
-    formaPagamento: tipo === 'receita' ? 'Pix' : 'Crédito',
+    formaPagamento,
+    cartaoId: defaultCard?.id,
+    cartaoNome: defaultCard?.nome,
     parcelaAtual: 1,
     totalParcelas: 1,
     valor: 0,
@@ -73,6 +112,7 @@ function createEmptyDraft(
 export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
   competencia,
   userApiKey,
+  creditCards,
   onSaveEntries,
   onNavigateList,
   onNavigateSettings,
@@ -80,21 +120,67 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
   const [mode, setMode] = useState<'chat' | 'manual'>('chat');
   const [promptInput, setPromptInput] = useState('');
   const [analyzing, setAnalyzing] = useState(false);
+  const [analyzingSource, setAnalyzingSource] = useState<'text' | 'voice' | null>(null);
   const [saving, setSaving] = useState(false);
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSeconds, setRecordingSeconds] = useState(0);
+
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaStreamRef = useRef<MediaStream | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const timerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const discardRecordingRef = useRef(false);
+  const recordingSecondsRef = useRef(0);
+  const selectedMimeRef = useRef('');
+  const messagesContainerRef = useRef<HTMLDivElement | null>(null);
+
   const [messages, setMessages] = useState<ChatMessage[]>([
     {
       id: 'welcome',
       role: 'assistant',
-      text: 'Descreva um gasto ou recebimento em linguagem natural (ex.: "300 tênis na Centauro em 3x", "Salário 6800" ou "Recebi 650 no Pix") e eu preparo o lançamento estruturado para sua confirmação.',
+      text: 'Digite ou grave um áudio descrevendo um gasto ou recebimento (ex.: "200 mercado no crédito Nubank", "300 tênis na Centauro em 3x" ou "Recebi 650 no Pix") e eu preparo o lançamento com a fatura calculada automaticamente.',
     },
   ]);
 
   const [draft, setDraft] = useState<ParsedExpenseDraft | null>(null);
   const [manualDraft, setManualDraft] = useState<ParsedExpenseDraft>(() =>
-    createEmptyDraft(competencia)
+    createEmptyDraft(competencia, creditCards)
   );
   const [manualValorText, setManualValorText] = useState('');
   const [formErrors, setFormErrors] = useState<string[]>([]);
+
+  const examplePrompts = useMemo(() => {
+    const defaultCard = getDefaultCreditCard(creditCards);
+    if (defaultCard) {
+      return [
+        `200 mercado no crédito ${defaultCard.nome}`,
+        ...EXAMPLE_PROMPTS.slice(1),
+      ];
+    }
+    return EXAMPLE_PROMPTS;
+  }, [creditCards]);
+
+  // If cards arrive asynchronously after mount, attach the default card to untouched manualDraft
+  useEffect(() => {
+    const def = getDefaultCreditCard(creditCards);
+    if (!def) return;
+    setManualDraft((prev) => {
+      if (prev.tipo === 'receita' || prev.formaPagamento !== 'Crédito' || prev.cartaoId) {
+        return prev;
+      }
+      return {
+        ...prev,
+        cartaoId: def.id,
+        cartaoNome: def.nome,
+        competencia: calculateCompetenciaForLancamento({
+          dataCompra: prev.dataCompra,
+          formaPagamento: prev.formaPagamento,
+          tipo: prev.tipo,
+          card: def,
+        }),
+      };
+    });
+  }, [creditCards]);
 
   const activeDraft = mode === 'chat' ? draft : manualDraft;
 
@@ -106,9 +192,41 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
     });
   }, [activeDraft]);
 
+  const stopStreamAndTimer = () => {
+    if (timerRef.current) {
+      clearInterval(timerRef.current);
+      timerRef.current = null;
+    }
+    if (mediaStreamRef.current) {
+      mediaStreamRef.current.getTracks().forEach((track) => track.stop());
+      mediaStreamRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      discardRecordingRef.current = true;
+      if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+        try {
+          mediaRecorderRef.current.stop();
+        } catch {
+          // ignore cleanup stop errors
+        }
+      }
+      stopStreamAndTimer();
+    };
+  }, []);
+
+  useEffect(() => {
+    const el = messagesContainerRef.current;
+    if (el) {
+      el.scrollTop = el.scrollHeight;
+    }
+  }, [messages.length, analyzing]);
+
   const handleAnalyze = async (customText?: string) => {
     const textToSend = (customText ?? promptInput).trim();
-    if (!textToSend || analyzing) return;
+    if (!textToSend || analyzing || isRecording) return;
 
     setFormErrors([]);
     setPromptInput('');
@@ -117,26 +235,33 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
       { id: `u_${Date.now()}`, role: 'user', text: textToSend },
     ]);
     setAnalyzing(true);
+    setAnalyzingSource('text');
 
     try {
       const extracted = await parseExpenseWithAI({
         text: textToSend,
         referenceDate: getTodayISO(),
         defaultCompetencia: competencia,
+        cardNames: creditCards.map((c) => c.nome),
         apiKey: userApiKey,
       });
-      setDraft(extracted);
-      const tipoLabel = extracted.tipo === 'receita' ? 'recebimento' : 'despesa';
+      const billed = applyCardBillingToDraft(extracted, creditCards, textToSend);
+      setDraft(billed);
+      const tipoLabel = billed.tipo === 'receita' ? 'recebimento' : 'despesa';
       const parcelasInfo =
-        extracted.totalParcelas > 1
-          ? ` em ${extracted.totalParcelas}x`
+        billed.totalParcelas > 1
+          ? ` em ${billed.totalParcelas}x`
+          : '';
+      const cardInfo =
+        billed.formaPagamento === 'Crédito' && billed.cartaoNome
+          ? ` no cartão ${billed.cartaoNome} (fatura de ${formatCompetenciaLabel(billed.competencia)})`
           : '';
       setMessages((prev) => [
         ...prev,
         {
           id: `a_${Date.now()}`,
           role: 'assistant',
-          text: `Extraí ${tipoLabel} "${extracted.estabelecimento}" (${extracted.categoria} / ${extracted.subcategoria}) no valor de ${formatBRL(extracted.valor)}${parcelasInfo}. Revise a prévia abaixo e confirme para salvar.`,
+          text: `Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Revise a prévia abaixo e confirme para salvar.`,
         },
       ]);
     } catch (err) {
@@ -147,6 +272,216 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
       ]);
     } finally {
       setAnalyzing(false);
+      setAnalyzingSource(null);
+    }
+  };
+
+  const processRecordedAudio = async (
+    chunks: Blob[],
+    rawMime: string,
+    durationSecs: number
+  ) => {
+    const normalizedMime = normalizeAudioMimeType(rawMime);
+    const audioBlob = new Blob(chunks, { type: rawMime || normalizedMime });
+
+    if (audioBlob.size === 0) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e_empty_${Date.now()}`,
+          role: 'error',
+          text: 'Nenhum áudio foi captado. Verifique o microfone e tente gravar novamente.',
+        },
+      ]);
+      return;
+    }
+
+    setAnalyzing(true);
+    setAnalyzingSource('voice');
+    setFormErrors([]);
+
+    try {
+      const audioBase64 = await blobToBase64(audioBlob);
+      const { transcription, draft: extracted } = await parseVoiceExpenseWithAI({
+        audioBase64,
+        mimeType: normalizedMime,
+        referenceDate: getTodayISO(),
+        defaultCompetencia: competencia,
+        cardNames: creditCards.map((c) => c.nome),
+        apiKey: userApiKey,
+      });
+
+      const billed = applyCardBillingToDraft(extracted, creditCards, transcription);
+      setDraft(billed);
+      const tipoLabel = billed.tipo === 'receita' ? 'recebimento' : 'despesa';
+      const parcelasInfo =
+        billed.totalParcelas > 1 ? ` em ${billed.totalParcelas}x` : '';
+      const cardInfo =
+        billed.formaPagamento === 'Crédito' && billed.cartaoNome
+          ? ` no cartão ${billed.cartaoNome} (fatura de ${formatCompetenciaLabel(billed.competencia)})`
+          : '';
+      const durationLabel = formatRecordingDuration(Math.max(1, durationSecs));
+      const spokenText = transcription || 'Áudio transcrito com sucesso';
+
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `u_voice_${Date.now()}`,
+          role: 'user',
+          text: spokenText,
+          isVoice: true,
+          durationLabel,
+        },
+        {
+          id: `a_voice_${Date.now()}`,
+          role: 'assistant',
+          text: `Entendi pela sua fala: "${spokenText}". Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Revise a prévia abaixo e confirme para salvar.`,
+        },
+      ]);
+    } catch (err) {
+      const msg =
+        err instanceof Error
+          ? err.message
+          : 'Erro ao transcrever e analisar o áudio com Gemini.';
+      setMessages((prev) => [
+        ...prev,
+        { id: `e_voice_${Date.now()}`, role: 'error', text: msg },
+      ]);
+    } finally {
+      setAnalyzing(false);
+      setAnalyzingSource(null);
+    }
+  };
+
+  const stopRecording = (discard = false) => {
+    discardRecordingRef.current = discard;
+    const recorder = mediaRecorderRef.current;
+    if (recorder && recorder.state !== 'inactive') {
+      try {
+        recorder.stop();
+      } catch {
+        stopStreamAndTimer();
+        setIsRecording(false);
+        setRecordingSeconds(0);
+      }
+    } else {
+      stopStreamAndTimer();
+      setIsRecording(false);
+      setRecordingSeconds(0);
+    }
+  };
+
+  const startRecording = async () => {
+    if (analyzing || isRecording) return;
+
+    if (
+      typeof navigator === 'undefined' ||
+      !navigator.mediaDevices?.getUserMedia ||
+      typeof MediaRecorder === 'undefined'
+    ) {
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e_mic_unsupported_${Date.now()}`,
+          role: 'error',
+          text: mapMicrophoneError({ name: 'NotSupportedError' }),
+        },
+      ]);
+      return;
+    }
+
+    setFormErrors([]);
+
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      mediaStreamRef.current = stream;
+
+      const preferredMime = selectSupportedAudioMimeType();
+      selectedMimeRef.current = preferredMime;
+      audioChunksRef.current = [];
+      discardRecordingRef.current = false;
+      recordingSecondsRef.current = 0;
+
+      let recorder: MediaRecorder;
+      try {
+        recorder = preferredMime
+          ? new MediaRecorder(stream, { mimeType: preferredMime })
+          : new MediaRecorder(stream);
+      } catch {
+        recorder = new MediaRecorder(stream);
+      }
+
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (event: BlobEvent) => {
+        if (event.data && event.data.size > 0) {
+          audioChunksRef.current.push(event.data);
+        }
+      };
+
+      recorder.onerror = () => {
+        stopStreamAndTimer();
+        setIsRecording(false);
+        setRecordingSeconds(0);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `e_rec_${Date.now()}`,
+            role: 'error',
+            text: 'Ocorreu um erro durante a gravação do áudio. Tente novamente.',
+          },
+        ]);
+      };
+
+      recorder.onstop = () => {
+        const chunks = [...audioChunksRef.current];
+        const mime = recorder.mimeType || selectedMimeRef.current || chunks[0]?.type || 'audio/webm';
+        const duration = recordingSecondsRef.current;
+        const shouldDiscard = discardRecordingRef.current;
+
+        audioChunksRef.current = [];
+        mediaRecorderRef.current = null;
+        stopStreamAndTimer();
+        setIsRecording(false);
+        setRecordingSeconds(0);
+        recordingSecondsRef.current = 0;
+
+        if (!shouldDiscard) {
+          void processRecordedAudio(chunks, mime, duration);
+        }
+      };
+
+      recorder.start();
+      setIsRecording(true);
+      setRecordingSeconds(0);
+
+      timerRef.current = setInterval(() => {
+        recordingSecondsRef.current += 1;
+        setRecordingSeconds(recordingSecondsRef.current);
+        if (recordingSecondsRef.current >= MAX_RECORDING_SECONDS) {
+          stopRecording(false);
+        }
+      }, 1000);
+    } catch (err) {
+      stopStreamAndTimer();
+      setIsRecording(false);
+      setRecordingSeconds(0);
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `e_mic_${Date.now()}`,
+          role: 'error',
+          text: mapMicrophoneError(err),
+        },
+      ]);
+    }
+  };
+
+  const handleToggleVoiceRecording = () => {
+    if (isRecording) {
+      stopRecording(false);
+    } else {
+      void startRecording();
     }
   };
 
@@ -182,7 +517,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
           },
         ]);
       } else {
-        setManualDraft(createEmptyDraft(competencia));
+        setManualDraft(createEmptyDraft(competencia, creditCards));
         setManualValorText('');
         setMessages((prev) => [
           ...prev,
@@ -228,7 +563,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             Lançamento Rápido
           </h1>
           <p className="mt-0.5 text-sm text-slate-500 dark:text-slate-400">
-            Digite como você fala ou preencha manualmente com parcelamento automático
+            Digite, fale por voz ou preencha manualmente com parcelamento automático
           </p>
         </div>
 
@@ -259,6 +594,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             role="tab"
             aria-selected={mode === 'manual'}
             onClick={() => {
+              if (isRecording) stopRecording(true);
               setMode('manual');
               setFormErrors([]);
             }}
@@ -277,14 +613,18 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
       {mode === 'chat' ? (
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-stretch">
           {/* Chat Conversation Column */}
-          <section className="lg:col-span-6 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col justify-between overflow-hidden">
-            <div className="p-4 sm:p-5 space-y-3.5 max-h-[380px] overflow-y-auto">
+          <section className="lg:col-span-6 rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 flex flex-col overflow-hidden">
+            <div
+              ref={messagesContainerRef}
+              className="flex-1 min-h-[260px] max-h-[520px] p-4 sm:p-5 space-y-3.5 overflow-y-auto"
+            >
               {messages.map((m) => (
                 <div
                   key={m.id}
                   className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}
                 >
                   <div
+                    role={m.role === 'error' ? 'alert' : undefined}
                     className={`max-w-[88%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
                       m.role === 'user'
                         ? 'bg-teal-700 text-white rounded-br-sm'
@@ -293,7 +633,16 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
                         : 'bg-slate-100 dark:bg-slate-800 text-slate-800 dark:text-slate-100 rounded-bl-sm'
                     }`}
                   >
-                    <p>{m.text}</p>
+                    {m.isVoice && (
+                      <div className="mb-1 flex items-center gap-1.5 text-[11px] font-medium text-teal-100">
+                        <Mic className="h-3 w-3 shrink-0" aria-hidden="true" />
+                        <span>Transcrição de voz</span>
+                        {m.durationLabel && (
+                          <span className="font-mono opacity-85">· {m.durationLabel}</span>
+                        )}
+                      </div>
+                    )}
+                    <p>{m.isVoice ? `“${m.text}”` : m.text}</p>
                     {m.role === 'error' && m.text.includes('Configurações') && (
                       <button
                         type="button"
@@ -309,58 +658,124 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
               {analyzing && (
                 <div className="flex items-center gap-2 text-xs text-slate-500 dark:text-slate-400 px-1">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-teal-700 dark:text-teal-400" />
-                  <span>Analisando gasto com Gemini...</span>
+                  <span>
+                    {analyzingSource === 'voice'
+                      ? 'Transcrevendo áudio e analisando com Gemini...'
+                      : 'Analisando lançamento com Gemini...'}
+                  </span>
                 </div>
               )}
             </div>
 
-            {/* Quick example buttons */}
-            <div className="border-t border-slate-100 dark:border-slate-800 px-4 py-3 bg-slate-50/70 dark:bg-slate-950/40">
-              <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">Exemplos rápidos:</p>
-              <div className="flex flex-wrap gap-1.5">
-                {EXAMPLE_PROMPTS.map((ex) => (
+            <div className="shrink-0">
+              {/* Quick example buttons */}
+              <div className="border-t border-slate-100 dark:border-slate-800 px-4 py-3 bg-slate-50/70 dark:bg-slate-950/40">
+                <p className="text-xs text-slate-500 dark:text-slate-400 mb-2">Exemplos rápidos:</p>
+                <div className="flex flex-wrap gap-1.5">
+                  {examplePrompts.map((ex) => (
+                    <button
+                      key={ex}
+                      type="button"
+                      disabled={analyzing || isRecording}
+                      onClick={() => handleAnalyze(ex)}
+                      className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-300 hover:border-teal-600 hover:text-teal-700 dark:hover:text-teal-300 disabled:opacity-50 transition-colors text-left"
+                    >
+                      {ex}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              {/* Chat Input Form + Voice Recorder */}
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  handleAnalyze();
+                }}
+                className="border-t border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 flex items-center gap-2"
+              >
+              {isRecording ? (
+                <div
+                  role="status"
+                  aria-live="polite"
+                  data-testid="voice-recording-bar"
+                  className="flex flex-1 items-center justify-between gap-2 rounded-xl border border-rose-300 dark:border-rose-800/80 bg-rose-50 dark:bg-rose-950/40 px-3 py-1.5 min-h-[44px]"
+                >
+                  <div className="flex items-center gap-2.5 min-w-0">
+                    <span
+                      className="relative flex h-2.5 w-2.5 shrink-0"
+                      aria-hidden="true"
+                    >
+                      <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-rose-500 opacity-75" />
+                      <span className="relative inline-flex h-2.5 w-2.5 rounded-full bg-rose-600" />
+                    </span>
+                    <span className="text-xs font-semibold text-rose-800 dark:text-rose-200 truncate">
+                      Gravando áudio
+                    </span>
+                    <span
+                      data-testid="voice-recording-timer"
+                      className="font-mono text-xs font-semibold text-rose-700 dark:text-rose-300 tabular-nums shrink-0"
+                    >
+                      {formatRecordingDuration(recordingSeconds)}
+                    </span>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => stopRecording(true)}
+                      aria-label="Cancelar gravação de voz"
+                      className="inline-flex h-9 w-9 items-center justify-center rounded-lg text-slate-600 dark:text-slate-300 hover:bg-rose-100 dark:hover:bg-rose-900/50 transition-colors"
+                    >
+                      <X className="h-4 w-4" aria-hidden="true" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleToggleVoiceRecording}
+                      aria-label="Parar gravação e enviar áudio"
+                      className="inline-flex items-center justify-center gap-1.5 rounded-lg bg-rose-600 px-3 py-2 text-xs font-semibold text-white hover:bg-rose-700 transition-colors min-h-[36px] whitespace-nowrap"
+                    >
+                      <Square className="h-3.5 w-3.5 fill-current" aria-hidden="true" />
+                      <span>Parar e enviar</span>
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <>
+                  <label htmlFor="chat-expense-input" className="sr-only">
+                    Descreva o gasto ou recebimento
+                  </label>
+                  <input
+                    id="chat-expense-input"
+                    type="text"
+                    value={promptInput}
+                    onChange={(e) => setPromptInput(e.target.value)}
+                    placeholder='Ex.: "38,50 almoço" ou "Recebi 650 no Pix"'
+                    className="flex-1 min-w-0 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[44px]"
+                  />
                   <button
-                    key={ex}
                     type="button"
                     disabled={analyzing}
-                    onClick={() => handleAnalyze(ex)}
-                    className="rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs text-slate-700 dark:text-slate-300 hover:border-teal-600 hover:text-teal-700 dark:hover:text-teal-300 transition-colors text-left"
+                    onClick={handleToggleVoiceRecording}
+                    aria-label="Gravar lançamento por voz"
+                    title="Toque para gravar por voz"
+                    className="inline-flex h-[44px] w-[44px] items-center justify-center rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-800 text-slate-700 dark:text-slate-200 hover:border-teal-600 hover:text-teal-700 dark:hover:border-teal-500 dark:hover:text-teal-300 disabled:opacity-50 transition-colors shrink-0"
                   >
-                    {ex}
+                    <Mic className="h-4 w-4" aria-hidden="true" />
                   </button>
-                ))}
-              </div>
+                  <button
+                    type="submit"
+                    disabled={analyzing || !promptInput.trim()}
+                    aria-label="Enviar gasto para análise com IA"
+                    className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-700 px-3.5 sm:px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50 transition-colors min-h-[44px] whitespace-nowrap shrink-0"
+                  >
+                    <Send className="h-4 w-4" aria-hidden="true" />
+                    <span className="hidden sm:inline">Analisar</span>
+                  </button>
+                </>
+              )}
+              </form>
             </div>
-
-            {/* Chat Input Form */}
-            <form
-              onSubmit={(e) => {
-                e.preventDefault();
-                handleAnalyze();
-              }}
-              className="border-t border-slate-200/80 dark:border-slate-800 p-3 sm:p-4 flex items-center gap-2.5"
-            >
-              <label htmlFor="chat-expense-input" className="sr-only">
-                Descreva o gasto
-              </label>
-              <input
-                id="chat-expense-input"
-                type="text"
-                value={promptInput}
-                onChange={(e) => setPromptInput(e.target.value)}
-                placeholder='Ex.: "38,50 almoço" ou "Recebi 650 no Pix"'
-                className="flex-1 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[44px]"
-              />
-              <button
-                type="submit"
-                disabled={analyzing || !promptInput.trim()}
-                aria-label="Enviar gasto para análise com IA"
-                className="inline-flex items-center justify-center gap-2 rounded-xl bg-teal-700 px-4 py-2.5 text-sm font-semibold text-white hover:bg-teal-800 disabled:opacity-50 transition-colors min-h-[44px] whitespace-nowrap shrink-0"
-              >
-                <Send className="h-4 w-4" aria-hidden="true" />
-                <span className="hidden sm:inline">Analisar</span>
-              </button>
-            </form>
           </section>
 
           {/* Structured Preview Confirmation Column */}
@@ -371,7 +786,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
                   Prévia de confirmação
                 </p>
                 <p className="text-sm text-slate-500 dark:text-slate-400 max-w-sm mx-auto">
-                  Assim que a IA extrair seu gasto, você poderá revisar cada campo e conferir todas as parcelas mensais antes de gravar no Firestore.
+                  Assim que a IA transcrever sua voz ou analisar o texto, você poderá revisar cada campo e conferir todas as parcelas mensais antes de gravar no Firestore.
                 </p>
                 <div className="pt-3">
                   <button
@@ -386,12 +801,14 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             ) : (
               <DraftConfirmationForm
                 draft={draft}
+                creditCards={creditCards}
                 subcategories={subcategoriesForCurrent}
                 previewInstallments={previewInstallments}
                 formErrors={formErrors}
                 saving={saving}
                 onChange={updateActiveDraft}
                 onConfirm={handleConfirmSave}
+                onNavigateSettings={onNavigateSettings}
                 onCancel={() => {
                   setDraft(null);
                   setFormErrors([]);
@@ -404,6 +821,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         <section className="max-w-2xl rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6">
           <DraftConfirmationForm
             draft={manualDraft}
+            creditCards={creditCards}
             valorTextOverride={manualValorText}
             onValorTextChange={(raw) => {
               setManualValorText(raw);
@@ -416,8 +834,9 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             saving={saving}
             onChange={updateActiveDraft}
             onConfirm={handleConfirmSave}
+            onNavigateSettings={onNavigateSettings}
             onCancel={() => {
-              setManualDraft(createEmptyDraft(competencia));
+              setManualDraft(createEmptyDraft(competencia, creditCards));
               setManualValorText('');
               setFormErrors([]);
             }}
@@ -431,6 +850,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
 
 interface DraftConfirmationFormProps {
   draft: ParsedExpenseDraft;
+  creditCards: CreditCardConfig[];
   valorTextOverride?: string;
   onValorTextChange?: (raw: string) => void;
   subcategories: string[];
@@ -439,12 +859,14 @@ interface DraftConfirmationFormProps {
   saving: boolean;
   onChange: (patch: Partial<ParsedExpenseDraft>) => void;
   onConfirm: () => Promise<void>;
+  onNavigateSettings: () => void;
   onCancel: () => void;
   isManual?: boolean;
 }
 
 const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
   draft,
+  creditCards,
   valorTextOverride,
   onValorTextChange,
   subcategories,
@@ -453,22 +875,119 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
   saving,
   onChange,
   onConfirm,
+  onNavigateSettings,
   onCancel,
   isManual = false,
 }) => {
   const isReceita = draft.tipo === 'receita';
+  const isCreditExpense = !isReceita && draft.formaPagamento === 'Crédito';
   const availableCategories = getCategoriesForTipo(isReceita ? 'receita' : 'despesa');
+
+  const selectedCard = useMemo(() => {
+    if (!isCreditExpense) return null;
+    if (draft.cartaoId) {
+      return creditCards.find((c) => c.id === draft.cartaoId) || null;
+    }
+    if (draft.cartaoNome) {
+      return (
+        creditCards.find(
+          (c) => c.nome.toLowerCase() === draft.cartaoNome?.toLowerCase()
+        ) || null
+      );
+    }
+    return null;
+  }, [isCreditExpense, draft.cartaoId, draft.cartaoNome, creditCards]);
+
+  const autoCalculatedComp = useMemo(
+    () =>
+      calculateCompetenciaForLancamento({
+        dataCompra: draft.dataCompra,
+        formaPagamento: draft.formaPagamento,
+        tipo: draft.tipo,
+        card: selectedCard,
+      }),
+    [draft.dataCompra, draft.formaPagamento, draft.tipo, selectedCard]
+  );
+
+  const isManualCompOverride =
+    Boolean(draft.competencia) && draft.competencia !== autoCalculatedComp;
 
   const handleSwitchTipo = (nextTipo: TipoLancamento) => {
     if (nextTipo === draft.tipo) return;
     const cats = getCategoriesForTipo(nextTipo);
     const firstCat = nextTipo === 'receita' ? 'Pix Recebido' : cats[0];
     const firstSub = getSubcategoriesFor(nextTipo, firstCat)[0] || 'Diversos';
+    const nextForma: FormaPagamento = nextTipo === 'receita' ? 'Pix' : 'Crédito';
+    const nextCard = nextTipo === 'despesa' ? getDefaultCreditCard(creditCards) : null;
+
     onChange({
       tipo: nextTipo,
       categoria: firstCat,
       subcategoria: firstSub,
-      formaPagamento: nextTipo === 'receita' ? 'Pix' : 'Crédito',
+      formaPagamento: nextForma,
+      cartaoId: nextCard?.id,
+      cartaoNome: nextCard?.nome,
+      competencia: calculateCompetenciaForLancamento({
+        dataCompra: draft.dataCompra,
+        formaPagamento: nextForma,
+        tipo: nextTipo,
+        card: nextCard,
+      }),
+    });
+  };
+
+  const handleDataCompraChange = (nextDate: string) => {
+    onChange({
+      dataCompra: nextDate,
+      competencia: calculateCompetenciaForLancamento({
+        dataCompra: nextDate,
+        formaPagamento: draft.formaPagamento,
+        tipo: draft.tipo,
+        card: selectedCard,
+      }),
+    });
+  };
+
+  const handleFormaPagamentoChange = (nextForma: FormaPagamento) => {
+    if (nextForma === 'Crédito' && !isReceita) {
+      const card = selectedCard || getDefaultCreditCard(creditCards);
+      onChange({
+        formaPagamento: nextForma,
+        cartaoId: card?.id,
+        cartaoNome: card?.nome,
+        competencia: calculateCompetenciaForLancamento({
+          dataCompra: draft.dataCompra,
+          formaPagamento: nextForma,
+          tipo: draft.tipo,
+          card,
+        }),
+      });
+    } else {
+      onChange({
+        formaPagamento: nextForma,
+        cartaoId: undefined,
+        cartaoNome: undefined,
+        competencia: calculateCompetenciaForLancamento({
+          dataCompra: draft.dataCompra,
+          formaPagamento: nextForma,
+          tipo: draft.tipo,
+          card: null,
+        }),
+      });
+    }
+  };
+
+  const handleCardChange = (cardId: string) => {
+    const card = creditCards.find((c) => c.id === cardId) || null;
+    onChange({
+      cartaoId: card?.id,
+      cartaoNome: card?.nome,
+      competencia: calculateCompetenciaForLancamento({
+        dataCompra: draft.dataCompra,
+        formaPagamento: 'Crédito',
+        tipo: draft.tipo,
+        card,
+      }),
     });
   };
 
@@ -537,6 +1056,69 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
           ))}
         </div>
       )}
+
+      {/* Clear Purchase Date / Card / Calculated Invoice Competence Preview Strip */}
+      <div
+        data-testid="billing-preview-summary"
+        className="rounded-xl border border-slate-200/90 dark:border-slate-700/80 bg-slate-50/90 dark:bg-slate-950/60 px-3.5 py-3 grid grid-cols-1 sm:grid-cols-3 gap-2.5 text-xs"
+      >
+        <div>
+          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Data da compra
+          </p>
+          <p
+            data-testid="preview-data-compra"
+            className="mt-0.5 font-mono font-semibold text-slate-900 dark:text-white tabular-nums flex items-center gap-1.5"
+          >
+            <Calendar className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+            <span>{formatDateBR(draft.dataCompra)}</span>
+          </p>
+        </div>
+
+        <div>
+          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            {isCreditExpense ? 'Cartão' : 'Pagamento'}
+          </p>
+          <p
+            data-testid="preview-cartao"
+            className="mt-0.5 font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5"
+          >
+            <CreditCard className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              {isCreditExpense
+                ? selectedCard
+                  ? selectedCard.nome
+                  : 'Sem cartão'
+                : draft.formaPagamento}
+            </span>
+          </p>
+          {isCreditExpense && selectedCard && (
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+              Fecha {String(selectedCard.diaFechamento).padStart(2, '0')} · Vence{' '}
+              {String(selectedCard.diaVencimento).padStart(2, '0')}
+            </p>
+          )}
+        </div>
+
+        <div>
+          <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+            Fatura / Competência
+          </p>
+          <p
+            data-testid="preview-competencia"
+            className="mt-0.5 font-semibold text-teal-800 dark:text-teal-300"
+          >
+            {formatCompetenciaLabel(draft.competencia)}
+          </p>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400">
+            {isManualCompOverride
+              ? 'Ajustada manualmente'
+              : isCreditExpense && selectedCard
+              ? 'Calculada pelo fechamento'
+              : 'Mês da data da compra'}
+          </p>
+        </div>
+      </div>
 
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
         <div>
@@ -644,20 +1226,26 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
             id="draft-data"
             type="date"
             value={draft.dataCompra}
-            onChange={(e) =>
-              onChange({
-                dataCompra: e.target.value,
-                competencia: e.target.value.slice(0, 7) || draft.competencia,
-              })
-            }
+            onChange={(e) => handleDataCompraChange(e.target.value)}
             className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
           />
         </div>
 
         <div>
-          <label htmlFor="draft-competencia" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
-            Competência inicial
-          </label>
+          <div className="flex items-center justify-between gap-2 mb-1">
+            <label htmlFor="draft-competencia" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+              Fatura / Competência
+            </label>
+            {isManualCompOverride && (
+              <button
+                type="button"
+                onClick={() => onChange({ competencia: autoCalculatedComp })}
+                className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline"
+              >
+                Usar calculada
+              </button>
+            )}
+          </div>
           <input
             id="draft-competencia"
             type="month"
@@ -674,7 +1262,7 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
           <select
             id="draft-pagamento"
             value={draft.formaPagamento}
-            onChange={(e) => onChange({ formaPagamento: e.target.value as FormaPagamento })}
+            onChange={(e) => handleFormaPagamentoChange(e.target.value as FormaPagamento)}
             className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
           >
             {FORMAS_PAGAMENTO.map((fp) => (
@@ -684,6 +1272,40 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
             ))}
           </select>
         </div>
+
+        {isCreditExpense && (
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label htmlFor="draft-cartao" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Cartão de crédito
+              </label>
+              {creditCards.length === 0 && (
+                <button
+                  type="button"
+                  onClick={onNavigateSettings}
+                  className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline"
+                >
+                  Cadastrar
+                </button>
+              )}
+            </div>
+            <select
+              id="draft-cartao"
+              value={selectedCard?.id || ''}
+              onChange={(e) => handleCardChange(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+            >
+              <option value="">Sem cartão (mês da compra)</option>
+              {creditCards.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.nome}
+                  {c.padrao ? ' (Padrão)' : ''} · Fecha {String(c.diaFechamento).padStart(2, '0')} / Vence{' '}
+                  {String(c.diaVencimento).padStart(2, '0')}
+                </option>
+              ))}
+            </select>
+          </div>
+        )}
 
         <div>
           <label htmlFor="draft-parcelas" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">

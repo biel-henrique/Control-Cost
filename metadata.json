@@ -1,6 +1,6 @@
 {
   "name": "FinFluxo",
   "description": "Controle financeiro pessoal PWA com lançamento rápido via IA Gemini, conciliação de extrato bancário e dashboard analítico integrado ao Firebase.",
-  "requestFramePermissions": [],
+  "requestFramePermissions": ["microphone"],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

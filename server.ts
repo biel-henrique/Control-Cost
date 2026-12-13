@@ -88,7 +88,7 @@ function mapGeminiError(error: unknown): { status: number; message: string } {
 
 async function createApp() {
   const app = express();
-  app.use(express.json({ limit: '2mb' }));
+  app.use(express.json({ limit: '10mb' }));
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -97,16 +97,119 @@ async function createApp() {
     });
   });
 
+  const SHARED_EXTRACTION_RULES = [
+    'Você é um assistente brasileiro especialista em controle financeiro pessoal.',
+    'Extraia um único lançamento estruturado em JSON a partir do relato em Português do Brasil.',
+    'Identifique primeiro se é uma DESPESA/CUSTO (`tipo: "despesa"`) ou um RECEBIMENTO/ENTRADA (`tipo: "receita"`, ex.: salário, Pix recebido, reembolso, freelance, dividendos, venda, comissão, depósito).',
+    `Categorias permitidas para despesa: ${CATEGORIAS_DESPESA_VALIDAS.join(', ')}.`,
+    `Categorias permitidas para receita: ${CATEGORIAS_RECEITA_VALIDAS.join(', ')}.`,
+    `Formas de pagamento permitidas: ${FORMAS_VALIDAS.join(', ')}.`,
+    'Regras:',
+    '- Para recebimentos como "recebi 650 no pix de freelance", "salário 6800 caiu hoje", "reembolso 120 pix do João", defina tipo = "receita", escolha a categoria de receita adequada ("Salário", "Pix Recebido", "Freelance & Serviços", "Investimentos", "Outras Entradas") e preencha estabelecimento com a origem/pagador (ex.: "Empresa", "João", "Cliente Freelance").',
+    '- Para salário mensal, marque recorrente = true e formaPagamento = "Transferência" (ou a forma informada).',
+    '- Se o usuário não mencionar data, use a data de referência (hoje). Se mencionar "ontem", subtraia 1 dia.',
+    '- Se o usuário mencionar parcelamento (ex.: "em 3x", "3 parcelas", "parcela 2/6", "em três vezes"), preencha totalParcelas e parcelaAtual (padrão 1).',
+    '- Para compras/recebimentos parcelados como "300 tênis na Centauro em 3x", defina valor = 300 e valorEhTotal = true. Se disser "3x de 100", defina valor = 100 e valorEhTotal = false.',
+    '- Identifique serviços de streaming (Netflix, Amazon Prime, Spotify, Disney+, Max, Globoplay, YouTube Premium) na categoria "Streaming" com subcategoria adequada ("Vídeo", "Música", "Jogos", "Nuvem & Apps") e recorrente = true.',
+    '- Se o usuário mencionar o nome de um cartão de crédito cadastrado (ou um banco/cartão como Nubank, Itaú, Inter, Santander, C6, XP, Bradesco, BTG), preencha cartaoNome com o nome do cartão mencionado e defina formaPagamento = "Crédito" (exceto se o usuário disse explicitamente débito/pix). Caso nenhum cartão seja mencionado, retorne cartaoNome = "".',
+    '- Sempre retorne conciliado = "pendente".',
+  ];
+
+  const DRAFT_SCHEMA_PROPERTIES = {
+    tipo: { type: Type.STRING, description: 'despesa ou receita' },
+    dataCompra: { type: Type.STRING, description: 'Data no formato YYYY-MM-DD' },
+    competencia: { type: Type.STRING, description: 'Mês de competência YYYY-MM' },
+    estabelecimento: {
+      type: Type.STRING,
+      description: 'Nome do estabelecimento/serviço (despesa) ou origem/pagador (receita)',
+    },
+    detalhe: { type: Type.STRING, description: 'Descrição curta do lançamento' },
+    categoria: { type: Type.STRING, description: 'Uma das categorias permitidas conforme o tipo' },
+    subcategoria: { type: Type.STRING, description: 'Subcategoria específica' },
+    formaPagamento: {
+      type: Type.STRING,
+      description: 'Crédito, Débito, Pix, Dinheiro, Boleto ou Transferência',
+    },
+    cartaoNome: {
+      type: Type.STRING,
+      description: 'Nome do cartão de crédito mencionado pelo usuário (ou string vazia se não mencionado)',
+    },
+    parcelaAtual: { type: Type.INTEGER, description: 'Número da parcela inicial (padrão 1)' },
+    totalParcelas: { type: Type.INTEGER, description: 'Total de parcelas (padrão 1)' },
+    valor: { type: Type.NUMBER, description: 'Valor numérico em reais (positivo)' },
+    valorEhTotal: {
+      type: Type.BOOLEAN,
+      description:
+        'True se o valor informado representa o total parcelado; false se já for o valor de cada parcela',
+    },
+    recorrente: {
+      type: Type.BOOLEAN,
+      description: 'True para assinaturas, salário ou contas fixas mensais',
+    },
+    conciliado: { type: Type.STRING, description: 'Sempre pendente' },
+  };
+
+  const DRAFT_REQUIRED_FIELDS = [
+    'tipo',
+    'dataCompra',
+    'competencia',
+    'estabelecimento',
+    'detalhe',
+    'categoria',
+    'subcategoria',
+    'formaPagamento',
+    'parcelaAtual',
+    'totalParcelas',
+    'valor',
+    'valorEhTotal',
+    'recorrente',
+    'conciliado',
+  ];
+
+  function sanitizeDraft(parsed: Record<string, unknown>, fallbackDate: string, fallbackComp: string) {
+    const tipo = parsed.tipo === 'receita' ? 'receita' : 'despesa';
+    const validCats = tipo === 'receita' ? CATEGORIAS_RECEITA_VALIDAS : CATEGORIAS_DESPESA_VALIDAS;
+    const fallbackCat = tipo === 'receita' ? 'Outras Entradas' : 'Outros';
+    const rawCat = String(parsed.categoria || '');
+    const rawForma = String(parsed.formaPagamento || '');
+    const rawDate = String(parsed.dataCompra || '');
+    const rawComp = String(parsed.competencia || '');
+
+    return {
+      ...parsed,
+      tipo,
+      dataCompra: /^\d{4}-\d{2}-\d{2}$/.test(rawDate) ? rawDate : fallbackDate,
+      competencia: /^\d{4}-\d{2}$/.test(rawComp) ? rawComp : fallbackComp,
+      estabelecimento: String(parsed.estabelecimento || '').trim(),
+      detalhe: String(parsed.detalhe || '').trim(),
+      categoria: validCats.includes(rawCat) ? rawCat : fallbackCat,
+      subcategoria: String(parsed.subcategoria || 'Diversos').trim() || 'Diversos',
+      formaPagamento: FORMAS_VALIDAS.includes(rawForma)
+        ? rawForma
+        : tipo === 'receita'
+        ? 'Pix'
+        : 'Crédito',
+      cartaoNome: String(parsed.cartaoNome || '').trim() || undefined,
+      parcelaAtual: Math.max(1, Number(parsed.parcelaAtual) || 1),
+      totalParcelas: Math.max(1, Number(parsed.totalParcelas) || 1),
+      valor: Math.abs(Number(parsed.valor) || 0),
+      valorEhTotal: typeof parsed.valorEhTotal === 'boolean' ? parsed.valorEhTotal : true,
+      recorrente: Boolean(parsed.recorrente),
+      conciliado: 'pendente',
+    };
+  }
+
   app.post('/api/ai/parse-expense', async (req, res) => {
     try {
-      const { text, referenceDate, defaultCompetencia } = req.body as {
+      const { text, referenceDate, defaultCompetencia, cardNames } = req.body as {
         text?: string;
         referenceDate?: string;
         defaultCompetencia?: string;
+        cardNames?: string[];
       };
 
       if (!text || !text.trim()) {
-        res.status(400).json({ error: 'Digite uma descrição do gasto para analisar.' });
+        res.status(400).json({ error: 'Digite uma descrição do gasto ou recebimento para analisar.' });
         return;
       }
 
@@ -119,87 +222,141 @@ async function createApp() {
         defaultCompetencia && /^\d{4}-\d{2}$/.test(defaultCompetencia)
           ? defaultCompetencia
           : today.slice(0, 7);
+      const cleanCards = Array.isArray(cardNames)
+        ? cardNames.map((n) => String(n || '').trim()).filter(Boolean)
+        : [];
+      const cardsContext =
+        cleanCards.length > 0
+          ? `\nCartões de crédito cadastrados do usuário: ${cleanCards.join(', ')}.`
+          : '';
 
       const response = await ai.models.generateContent({
         model: MODEL_NAME,
-        contents: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.\nMensagem do usuário: "${text.trim()}"`,
+        contents: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.${cardsContext}\nMensagem do usuário: "${text.trim()}"`,
+        config: {
+          thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+          systemInstruction: SHARED_EXTRACTION_RULES.join('\n'),
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: DRAFT_SCHEMA_PROPERTIES,
+            required: DRAFT_REQUIRED_FIELDS,
+          },
+        },
+      });
+
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      res.json({
+        draft: sanitizeDraft(parsed, today, comp),
+      });
+    } catch (error) {
+      const mapped = mapGeminiError(error);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  app.post('/api/ai/parse-voice', async (req, res) => {
+    try {
+      const { audioBase64, mimeType, referenceDate, defaultCompetencia, cardNames } = req.body as {
+        audioBase64?: string;
+        mimeType?: string;
+        referenceDate?: string;
+        defaultCompetencia?: string;
+        cardNames?: string[];
+      };
+
+      if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.trim().length < 20) {
+        res.status(400).json({ error: 'Áudio vazio ou muito curto. Tente falar novamente.' });
+        return;
+      }
+
+      if (audioBase64.length > 9_000_000) {
+        res.status(413).json({
+          error: 'O áudio gravado excedeu o limite permitido. Grave uma mensagem mais curta.',
+        });
+        return;
+      }
+
+      const cleanMime = String(mimeType || 'audio/webm')
+        .split(';')[0]
+        .trim()
+        .toLowerCase();
+      const normalizedMime =
+        cleanMime === 'audio/x-m4a' || cleanMime === 'audio/m4a'
+          ? 'audio/mp4'
+          : cleanMime.startsWith('audio/')
+          ? cleanMime
+          : 'audio/webm';
+
+      const ai = getGeminiClient(req);
+      const today =
+        referenceDate && /^\d{4}-\d{2}-\d{2}$/.test(referenceDate)
+          ? referenceDate
+          : new Date().toISOString().slice(0, 10);
+      const comp =
+        defaultCompetencia && /^\d{4}-\d{2}$/.test(defaultCompetencia)
+          ? defaultCompetencia
+          : today.slice(0, 7);
+      const cleanCards = Array.isArray(cardNames)
+        ? cardNames.map((n) => String(n || '').trim()).filter(Boolean)
+        : [];
+      const cardsContext =
+        cleanCards.length > 0
+          ? `\nCartões de crédito cadastrados do usuário: ${cleanCards.join(', ')}.`
+          : '';
+
+      const response = await ai.models.generateContent({
+        model: MODEL_NAME,
+        contents: {
+          parts: [
+            {
+              inlineData: {
+                mimeType: normalizedMime,
+                data: audioBase64.trim(),
+              },
+            },
+            {
+              text: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.${cardsContext}\nTranscreva fielmente a fala em Português do Brasil no campo "transcricao" e extraia os dados estruturados do gasto ou recebimento falado no áudio.`,
+            },
+          ],
+        },
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction: [
-            'Você é um assistente brasileiro especialista em controle financeiro pessoal.',
-            'Extraia um único lançamento estruturado em JSON a partir do texto em linguagem natural em Português do Brasil.',
-            'Identifique primeiro se é uma DESPESA/CUSTO (`tipo: "despesa"`) ou um RECEBIMENTO/ENTRADA (`tipo: "receita"`, ex.: salário, Pix recebido, reembolso, freelance, dividendos, venda, comissão, depósito).',
-            `Categorias permitidas para despesa: ${CATEGORIAS_DESPESA_VALIDAS.join(', ')}.`,
-            `Categorias permitidas para receita: ${CATEGORIAS_RECEITA_VALIDAS.join(', ')}.`,
-            `Formas de pagamento permitidas: ${FORMAS_VALIDAS.join(', ')}.`,
-            'Regras:',
-            '- Para recebimentos como "recebi 650 no pix de freelance", "salário 6800 caiu hoje", "reembolso 120 pix do João", defina tipo = "receita", escolha a categoria de receita adequada ("Salário", "Pix Recebido", "Freelance & Serviços", "Investimentos", "Outras Entradas") e preencha estabelecimento com a origem/pagador (ex.: "Empresa", "João", "Cliente Freelance").',
-            '- Para salário mensal, marque recorrente = true e formaPagamento = "Transferência" (ou a forma informada).',
-            '- Se o usuário não mencionar data, use a data de referência (hoje). Se mencionar "ontem", subtraia 1 dia.',
-            '- Se o usuário mencionar parcelamento (ex.: "em 3x", "3 parcelas", "parcela 2/6"), preencha totalParcelas e parcelaAtual (padrão 1).',
-            '- Para compras/recebimentos parcelados como "300 tênis na Centauro em 3x", defina valor = 300 e valorEhTotal = true. Se disser "3x de 100", defina valor = 100 e valorEhTotal = false.',
-            '- Identifique serviços de streaming (Netflix, Amazon Prime, Spotify, Disney+, Max, Globoplay, YouTube Premium) na categoria "Streaming" com subcategoria adequada ("Vídeo", "Música", "Jogos", "Nuvem & Apps") e recorrente = true.',
-            '- Sempre retorne conciliado = "pendente".',
+            ...SHARED_EXTRACTION_RULES,
+            '- Primeiro transcreva exatamente o que o usuário falou em Português do Brasil no campo "transcricao".',
+            '- Se o áudio estiver silencioso, inaudível ou sem nenhum gasto/recebimento identificável, retorne transcricao explicando brevemente ou vazia e valor = 0.',
           ].join('\n'),
           responseMimeType: 'application/json',
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              tipo: { type: Type.STRING, description: 'despesa ou receita' },
-              dataCompra: { type: Type.STRING, description: 'Data no formato YYYY-MM-DD' },
-              competencia: { type: Type.STRING, description: 'Mês de competência YYYY-MM' },
-              estabelecimento: { type: Type.STRING, description: 'Nome do estabelecimento/serviço (despesa) ou origem/pagador (receita)' },
-              detalhe: { type: Type.STRING, description: 'Descrição curta do lançamento' },
-              categoria: { type: Type.STRING, description: 'Uma das categorias permitidas conforme o tipo' },
-              subcategoria: { type: Type.STRING, description: 'Subcategoria específica' },
-              formaPagamento: { type: Type.STRING, description: 'Crédito, Débito, Pix, Dinheiro, Boleto ou Transferência' },
-              parcelaAtual: { type: Type.INTEGER, description: 'Número da parcela inicial (padrão 1)' },
-              totalParcelas: { type: Type.INTEGER, description: 'Total de parcelas (padrão 1)' },
-              valor: { type: Type.NUMBER, description: 'Valor numérico em reais (positivo)' },
-              valorEhTotal: { type: Type.BOOLEAN, description: 'True se o valor informado representa o total parcelado; false se já for o valor de cada parcela' },
-              recorrente: { type: Type.BOOLEAN, description: 'True para assinaturas, salário ou contas fixas mensais' },
-              conciliado: { type: Type.STRING, description: 'Sempre pendente' },
+              transcricao: {
+                type: Type.STRING,
+                description: 'Transcrição fiel da fala do usuário em Português do Brasil',
+              },
+              ...DRAFT_SCHEMA_PROPERTIES,
             },
-            required: [
-              'tipo',
-              'dataCompra',
-              'competencia',
-              'estabelecimento',
-              'detalhe',
-              'categoria',
-              'subcategoria',
-              'formaPagamento',
-              'parcelaAtual',
-              'totalParcelas',
-              'valor',
-              'valorEhTotal',
-              'recorrente',
-              'conciliado',
-            ],
+            required: ['transcricao', ...DRAFT_REQUIRED_FIELDS],
           },
         },
       });
 
-      const parsed = JSON.parse((response.text ?? '{}').trim());
-      const tipo = parsed.tipo === 'receita' ? 'receita' : 'despesa';
-      const validCats = tipo === 'receita' ? CATEGORIAS_RECEITA_VALIDAS : CATEGORIAS_DESPESA_VALIDAS;
-      const fallbackCat = tipo === 'receita' ? 'Outras Entradas' : 'Outros';
+      const parsed = JSON.parse((response.text ?? '{}').trim()) as Record<string, unknown>;
+      const transcription = String(parsed.transcricao || '').trim();
+      const { transcricao: _omit, ...draftFields } = parsed;
+
+      if (!transcription && (!draftFields.valor || Number(draftFields.valor) === 0)) {
+        res.status(422).json({
+          error:
+            'Não consegui entender a fala no áudio gravado. Tente falar mais perto do microfone.',
+        });
+        return;
+      }
 
       res.json({
-        draft: {
-          ...parsed,
-          tipo,
-          categoria: validCats.includes(parsed.categoria) ? parsed.categoria : fallbackCat,
-          formaPagamento: FORMAS_VALIDAS.includes(parsed.formaPagamento)
-            ? parsed.formaPagamento
-            : tipo === 'receita'
-            ? 'Pix'
-            : 'Crédito',
-          parcelaAtual: Math.max(1, Number(parsed.parcelaAtual) || 1),
-          totalParcelas: Math.max(1, Number(parsed.totalParcelas) || 1),
-          valor: Math.abs(Number(parsed.valor) || 0),
-          conciliado: 'pendente',
-        },
+        transcription,
+        draft: sanitizeDraft(draftFields, today, comp),
       });
     } catch (error) {
       const mapped = mapGeminiError(error);

@@ -20,6 +20,8 @@ export interface Lancamento {
   categoria: string;
   subcategoria: string;
   formaPagamento: FormaPagamento;
+  cartaoId?: string;
+  cartaoNome?: string;
   parcelaAtual: number;
   totalParcelas: number;
   valor: number; // valor absoluto positivo em R$
@@ -39,12 +41,27 @@ export interface ParsedExpenseDraft {
   categoria: string;
   subcategoria: string;
   formaPagamento: FormaPagamento;
+  cartaoId?: string;
+  cartaoNome?: string;
   parcelaAtual: number;
   totalParcelas: number;
   valor: number;
   recorrente: boolean;
   conciliado: ConciliacaoStatus;
   valorEhTotal?: boolean;
+}
+
+export interface CreditCardConfig {
+  id: string;
+  nome: string;
+  diaFechamento: number; // 1..31
+  diaVencimento: number; // 1..31
+  padrao: boolean;
+}
+
+export interface UserCardsConfig {
+  cards: CreditCardConfig[];
+  updatedAt: string;
 }
 
 export interface BankStatementLine {

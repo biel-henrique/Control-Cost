@@ -2,16 +2,31 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   addMonthsToCompetencia,
+  applyCardBillingToDraft,
+  calculateCompetenciaForLancamento,
+  calculateCreditCardCompetencia,
+  computeCategoryVariation,
+  computeDailySpendingPace,
   computeDashboardMetrics,
+  computeMonthlyEvolution,
+  computePaymentMethodBreakdown,
   computeStatementBalance,
   expandInstallments,
   filterLancamentos,
   formatCompetenciaLabel,
+  getAvailableCompetencias,
+  normalizeCreditCards,
   parseBankStatementText,
   parseBrazilianCurrency,
+  resolveCreditCard,
+  validateCreditCard,
   validateExpenseDraft,
 } from './finance';
-import { buildDemoSeedLancamentos, buildSampleBankStatementCSV } from './seedData';
+import {
+  buildDemoSeedCreditCards,
+  buildDemoSeedLancamentos,
+  buildSampleBankStatementCSV,
+} from './seedData';
 
 test('parseBrazilianCurrency handles signed and unsigned BRL formats cleanly', () => {
   assert.equal(parseBrazilianCurrency('38,50'), 38.5);
@@ -86,9 +101,9 @@ test('parseBankStatementText detects entradas vs saidas and computes statement b
   const summary = computeStatementBalance(parsedCsv);
   assert.equal(summary.entradasCount, 2);
   assert.equal(summary.saidasCount, 7);
-  assert.equal(summary.totalEntradas, 770); // 650 + 120
-  assert.equal(summary.totalSaidas, 399.4); // 27.9 + 94.5 + 100 + 38.5 + 64.2 + 47.8 + 26.5
-  assert.equal(summary.balanco, 370.6); // 770 - 399.4
+  assert.equal(summary.totalEntradas, 770);
+  assert.equal(summary.totalSaidas, 399.4);
+  assert.equal(summary.balanco, 370.6);
 
   const freeText = `
     05/12/2026 CREDITO SALARIO EMPRESA R$ 5.000,00
@@ -106,11 +121,10 @@ test('computeDashboardMetrics calculates totalReceitas, totalDespesas, balancoMe
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
   const overall = computeDashboardMetrics(seed, '2026-12', null);
 
-  assert.equal(overall.totalReceitas, 7450); // 6800 + 650
-  assert.equal(overall.totalDespesas, 1323.5);
-  assert.equal(overall.balancoMes, 6126.5); // 7450 - 1323.5
+  assert.equal(overall.totalReceitas, 7450);
+  assert.equal(overall.totalDespesas, 1688.9);
+  assert.equal(overall.balancoMes, 5761.1);
   assert.ok(overall.receitasByCategory.some((c) => c.categoria === 'Salário'));
-  // Expense categories should not contain income categories
   assert.equal(overall.byCategory.some((c) => c.categoria === 'Salário'), false);
   assert.equal(overall.upcomingInstallments[1].total, 340);
 
@@ -121,14 +135,163 @@ test('computeDashboardMetrics calculates totalReceitas, totalDespesas, balancoMe
   );
 });
 
+test('computePaymentMethodBreakdown aggregates expenses across all payment methods accurately', () => {
+  const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
+  const breakdown = computePaymentMethodBreakdown(seed, '2026-12');
+
+  assert.equal(breakdown.length, 5);
+  const byForma = new Map(breakdown.map((b) => [b.forma, b]));
+  assert.equal(byForma.get('Crédito')?.total, 622.1);
+  assert.equal(byForma.get('Débito')?.total, 524.8);
+  assert.equal(byForma.get('Pix')?.total, 327.1);
+  assert.equal(byForma.get('Boleto/Transferência')?.total, 129.9);
+  assert.equal(byForma.get('Dinheiro')?.total, 85);
+
+  const sumTotals = breakdown.reduce((acc, item) => acc + item.total, 0);
+  assert.equal(Math.round(sumTotals * 100) / 100, 1688.9);
+});
+
+test('computeDailySpendingPace builds monotonic day 1..31 cumulative totals matching month totals', () => {
+  const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
+  const pace = computeDailySpendingPace(seed, '2026-12');
+
+  assert.equal(pace.points.length, 31);
+  assert.equal(pace.competenciaAnterior, '2026-11');
+  assert.equal(pace.totalAtual, 1688.9);
+  assert.equal(pace.totalAnterior, 1744.1);
+  assert.equal(pace.points[30].atualAcumulado, 1688.9);
+  assert.equal(pace.points[30].anteriorAcumulado, 1744.1);
+
+  for (let i = 1; i < pace.points.length; i++) {
+    assert.ok(pace.points[i].atualAcumulado >= pace.points[i - 1].atualAcumulado);
+    assert.ok(pace.points[i].anteriorAcumulado >= pace.points[i - 1].anteriorAcumulado);
+  }
+});
+
+test('computeMonthlyEvolution supports arbitrary non-consecutive months and computeCategoryVariation highlights reductions and increases', () => {
+  const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
+  const available = getAvailableCompetencias(seed);
+  assert.ok(available.includes('2026-09'));
+  assert.ok(available.includes('2026-10'));
+  assert.ok(available.includes('2026-11'));
+  assert.ok(available.includes('2026-12'));
+
+  // Non-consecutive comparison: Out/26 vs Dez/26
+  const evolution = computeMonthlyEvolution(seed, ['2026-12', '2026-10']);
+  assert.deepEqual(
+    evolution.map((e) => e.competencia),
+    ['2026-10', '2026-12']
+  );
+  assert.equal(evolution[0].recebido, 8000);
+  assert.equal(evolution[0].custo, 1757.7);
+  assert.equal(evolution[0].saldo, 6242.3);
+  assert.equal(evolution[1].recebido, 7450);
+  assert.equal(evolution[1].custo, 1688.9);
+  assert.equal(evolution[1].saldo, 5761.1);
+
+  const variation = computeCategoryVariation(seed, '2026-12', '2026-11');
+  const alim = variation.find((v) => v.categoria === 'Alimentação');
+  const compras = variation.find((v) => v.categoria === 'Compras');
+  assert.equal(alim?.status, 'reducao'); // 630.8 vs 690
+  assert.equal(compras?.status, 'aumento'); // 340 vs 240
+});
+
 test('filterLancamentos filters by tipo (receita vs despesa) and validates input', () => {
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
   const receitas = filterLancamentos(seed, { competencia: '2026-12', tipo: 'receita' });
   assert.equal(receitas.length, 2);
 
   const despesas = filterLancamentos(seed, { competencia: '2026-12', tipo: 'despesa' });
-  assert.equal(despesas.length, 11);
+  assert.equal(despesas.length, 14);
 
   const errors = validateExpenseDraft({ tipo: 'receita', estabelecimento: '', valor: 0, dataCompra: 'invalid' });
   assert.ok(errors.length >= 3);
 });
+
+test('calculateCreditCardCompetencia handles same-month and cross-month closing/due rules accurately', () => {
+  const itau = { diaFechamento: 5, diaVencimento: 12 }; // closes 5, due 12 (same month)
+  const nubank = { diaFechamento: 25, diaVencimento: 2 }; // closes 25, due 2 (next month)
+
+  // Itaú: before closing -> same month; on/after closing -> next month
+  assert.equal(calculateCreditCardCompetencia('2026-12-04', itau), '2026-12');
+  assert.equal(calculateCreditCardCompetencia('2026-12-05', itau), '2027-01');
+  assert.equal(calculateCreditCardCompetencia('2026-12-20', itau), '2027-01');
+
+  // Nubank (diaVencimento < diaFechamento): before closing -> +1 month (due month); on/after closing -> +2 months
+  assert.equal(calculateCreditCardCompetencia('2026-12-10', nubank), '2027-01');
+  assert.equal(calculateCreditCardCompetencia('2026-12-25', nubank), '2027-02');
+  assert.equal(calculateCreditCardCompetencia('2026-12-28', nubank), '2027-02');
+
+  // Non-credit payment methods always ignore closing date and keep purchase month
+  assert.equal(
+    calculateCompetenciaForLancamento({ dataCompra: '2026-12-28', formaPagamento: 'Pix', card: nubank }),
+    '2026-12'
+  );
+  assert.equal(
+    calculateCompetenciaForLancamento({ dataCompra: '2026-12-28', formaPagamento: 'Débito', card: nubank }),
+    '2026-12'
+  );
+  assert.equal(
+    calculateCompetenciaForLancamento({ dataCompra: '2026-12-28', formaPagamento: 'Dinheiro', card: nubank }),
+    '2026-12'
+  );
+  assert.equal(
+    calculateCompetenciaForLancamento({ dataCompra: '2026-12-28', formaPagamento: 'Boleto', card: nubank }),
+    '2026-12'
+  );
+});
+
+test('applyCardBillingToDraft resolves mentioned or default card and expandInstallments advances from calculated competence', () => {
+  const cards = buildDemoSeedCreditCards(); // Nubank (default, 25/02) and Itaú (05/12)
+
+  // Mentioned card with accentless spelling ("itau")
+  const resolvedItau = resolveCreditCard(cards, { rawText: '200 mercado no credito itau' });
+  assert.equal(resolvedItau?.nome, 'Itaú');
+
+  // Unmentioned card falls back to default (Nubank)
+  const resolvedDefault = resolveCreditCard(cards, { rawText: '300 tênis na Centauro em 3x no crédito' });
+  assert.equal(resolvedDefault?.nome, 'Nubank');
+
+  // Installments on Nubank bought on 2026-12-26 (>= closing 25, due 02 -> Feb 2027, Mar 2027, Apr 2027)
+  const billedDraft = applyCardBillingToDraft(
+    {
+      tipo: 'despesa',
+      dataCompra: '2026-12-26',
+      competencia: '2026-12',
+      estabelecimento: 'Centauro',
+      detalhe: 'Tênis',
+      categoria: 'Compras',
+      subcategoria: 'Vestuário & Calçados',
+      formaPagamento: 'Crédito',
+      parcelaAtual: 1,
+      totalParcelas: 3,
+      valor: 300,
+      valorEhTotal: true,
+      recorrente: false,
+      conciliado: 'pendente',
+    },
+    cards,
+    '300 tênis na Centauro em 3x no crédito'
+  );
+
+  assert.equal(billedDraft.cartaoNome, 'Nubank');
+  assert.equal(billedDraft.competencia, '2027-02');
+
+  const installments = expandInstallments(billedDraft);
+  assert.deepEqual(
+    installments.map((i) => ({ p: i.parcelaAtual, comp: i.competencia, card: i.cartaoNome })),
+    [
+      { p: 1, comp: '2027-02', card: 'Nubank' },
+      { p: 2, comp: '2027-03', card: 'Nubank' },
+      { p: 3, comp: '2027-04', card: 'Nubank' },
+    ]
+  );
+
+  // Validation and single-default normalization
+  const invalid = validateCreditCard({ nome: 'Nubank', diaFechamento: 0, diaVencimento: 32 }, cards);
+  assert.equal(invalid.length, 3);
+  const normalized = normalizeCreditCards(cards, 'card_demo_itau');
+  assert.equal(normalized.filter((c) => c.padrao).length, 1);
+  assert.equal(normalized.find((c) => c.padrao)?.nome, 'Itaú');
+});
+

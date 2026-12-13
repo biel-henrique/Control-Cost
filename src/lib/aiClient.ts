@@ -9,6 +9,7 @@ export async function parseExpenseWithAI(params: {
   text: string;
   referenceDate: string;
   defaultCompetencia: string;
+  cardNames?: string[];
   apiKey?: string;
 }): Promise<ParsedExpenseDraft> {
   const headers: Record<string, string> = {
@@ -25,6 +26,7 @@ export async function parseExpenseWithAI(params: {
       text: params.text,
       referenceDate: params.referenceDate,
       defaultCompetencia: params.defaultCompetencia,
+      cardNames: params.cardNames || [],
     }),
   });
 
@@ -33,6 +35,43 @@ export async function parseExpenseWithAI(params: {
     throw new Error(data.error || 'Não foi possível analisar o lançamento com a IA.');
   }
   return data.draft as ParsedExpenseDraft;
+}
+
+export async function parseVoiceExpenseWithAI(params: {
+  audioBase64: string;
+  mimeType: string;
+  referenceDate: string;
+  defaultCompetencia: string;
+  cardNames?: string[];
+  apiKey?: string;
+}): Promise<{ transcription: string; draft: ParsedExpenseDraft }> {
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+  };
+  if (params.apiKey && params.apiKey.trim()) {
+    headers['X-Gemini-Api-Key'] = params.apiKey.trim();
+  }
+
+  const res = await fetch('/api/ai/parse-voice', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({
+      audioBase64: params.audioBase64,
+      mimeType: params.mimeType,
+      referenceDate: params.referenceDate,
+      defaultCompetencia: params.defaultCompetencia,
+      cardNames: params.cardNames || [],
+    }),
+  });
+
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error(data.error || 'Não foi possível transcrever e analisar o áudio com a IA.');
+  }
+  return {
+    transcription: String(data.transcription || '').trim(),
+    draft: data.draft as ParsedExpenseDraft,
+  };
 }
 
 export async function reconcileStatementWithAI(params: {

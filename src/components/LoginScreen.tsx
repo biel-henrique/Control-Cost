@@ -1,5 +1,13 @@
 import React from 'react';
-import { ArrowRight, BarChart3, CheckCircle2, MessageSquareText, ShieldCheck } from 'lucide-react';
+import {
+  ArrowRight,
+  BarChart3,
+  CheckCircle2,
+  MessageSquareText,
+  Moon,
+  ShieldCheck,
+  Sun,
+} from 'lucide-react';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface LoginScreenProps {
@@ -7,6 +15,8 @@ interface LoginScreenProps {
   onDemoMode: () => void;
   loading: boolean;
   error: string | null;
+  theme?: 'light' | 'dark';
+  onToggleTheme?: (theme: 'light' | 'dark') => void;
 }
 
 export const LoginScreen: React.FC<LoginScreenProps> = ({
@@ -14,6 +24,8 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
   onDemoMode,
   loading,
   error,
+  theme = 'light',
+  onToggleTheme,
 }) => {
   return (
     <div className="min-h-screen bg-slate-50 dark:bg-slate-950 text-slate-900 dark:text-slate-100 flex flex-col">
@@ -27,7 +39,28 @@ export const LoginScreen: React.FC<LoginScreenProps> = ({
               FinFluxo
             </span>
           </div>
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
+            {onToggleTheme && (
+              <button
+                type="button"
+                onClick={() => onToggleTheme(theme === 'dark' ? 'light' : 'dark')}
+                aria-label={theme === 'dark' ? 'Ativar modo claro' : 'Ativar modo escuro'}
+                aria-pressed={theme === 'dark'}
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 transition-colors min-h-[36px] whitespace-nowrap"
+              >
+                {theme === 'dark' ? (
+                  <>
+                    <Sun className="h-3.5 w-3.5 text-amber-400" aria-hidden="true" />
+                    <span className="hidden sm:inline">Modo claro</span>
+                  </>
+                ) : (
+                  <>
+                    <Moon className="h-3.5 w-3.5 text-slate-600" aria-hidden="true" />
+                    <span className="hidden sm:inline">Modo escuro</span>
+                  </>
+                )}
+              </button>
+            )}
             <PWAInstallButton compact />
           </div>
         </div>

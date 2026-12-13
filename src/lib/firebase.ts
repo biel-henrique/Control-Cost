@@ -12,7 +12,12 @@ import {
   writeBatch,
   type Unsubscribe,
 } from 'firebase/firestore';
-import type { Lancamento, UserApiConfig } from '../types/finance';
+import type {
+  CreditCardConfig,
+  Lancamento,
+  UserApiConfig,
+  UserCardsConfig,
+} from '../types/finance';
 
 export const firebaseConfig = {
   apiKey: "AIzaSyAprPNXC7Ne26v9pETNVHD6ShCNzJQJsAM",
@@ -63,6 +68,8 @@ export function subscribeUserLancamentos(
           categoria: String(data.categoria || 'Outros'),
           subcategoria: String(data.subcategoria || 'Diversos'),
           formaPagamento: data.formaPagamento || 'Crédito',
+          cartaoId: data.cartaoId ? String(data.cartaoId) : undefined,
+          cartaoNome: data.cartaoNome ? String(data.cartaoNome) : undefined,
           parcelaAtual: Number(data.parcelaAtual || 1),
           totalParcelas: Number(data.totalParcelas || 1),
           valor: Number(data.valor || 0),
@@ -162,4 +169,46 @@ export async function saveUserApiConfig(uid: string, geminiApiKey: string): Prom
 export async function clearUserApiConfig(uid: string): Promise<void> {
   const ref = doc(db, 'users', uid, 'config', 'api');
   await setDoc(ref, { geminiApiKey: '', updatedAt: new Date().toISOString() }, { merge: true });
+}
+
+export async function getUserCardsConfig(uid: string): Promise<UserCardsConfig | null> {
+  const ref = doc(db, 'users', uid, 'config', 'cards');
+  const snap = await getDoc(ref);
+  if (!snap.exists()) return null;
+  const data = snap.data();
+  const rawCards = Array.isArray(data.cards) ? data.cards : [];
+  const cards: CreditCardConfig[] = rawCards
+    .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+    .map((item, idx) => ({
+      id: String(item.id || `card_${idx + 1}`),
+      nome: String(item.nome || '').trim(),
+      diaFechamento: Math.max(1, Math.min(31, Number(item.diaFechamento) || 1)),
+      diaVencimento: Math.max(1, Math.min(31, Number(item.diaVencimento) || 1)),
+      padrao: Boolean(item.padrao),
+    }))
+    .filter((c) => c.nome.length > 0);
+
+  return {
+    cards,
+    updatedAt: String(data.updatedAt || ''),
+  };
+}
+
+export async function saveUserCardsConfig(
+  uid: string,
+  cards: CreditCardConfig[]
+): Promise<UserCardsConfig> {
+  const ref = doc(db, 'users', uid, 'config', 'cards');
+  const payload: UserCardsConfig = {
+    cards: cards.map((c) => ({
+      id: c.id,
+      nome: c.nome.trim(),
+      diaFechamento: Math.max(1, Math.min(31, Math.round(Number(c.diaFechamento) || 1))),
+      diaVencimento: Math.max(1, Math.min(31, Math.round(Number(c.diaVencimento) || 1))),
+      padrao: Boolean(c.padrao),
+    })),
+    updatedAt: new Date().toISOString(),
+  };
+  await setDoc(ref, payload, { merge: true });
+  return payload;
 }

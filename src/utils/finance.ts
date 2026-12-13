@@ -1,6 +1,7 @@
 import {
   BankStatementLine,
   ConciliacaoStatus,
+  CreditCardConfig,
   FormaPagamento,
   getCategoryColor,
   Lancamento,
@@ -173,6 +174,8 @@ export function expandInstallments(
     const parcelaValor = i === 0 ? roundCents(perParcelBase + residue) : perParcelBase;
     const comp = addMonthsToCompetencia(baseCompetencia, i);
 
+    const isCreditExpense = tipo !== 'receita' && (draft.formaPagamento || 'Crédito') === 'Crédito';
+
     entries.push({
       tipo,
       dataCompra: draft.dataCompra,
@@ -182,6 +185,8 @@ export function expandInstallments(
       categoria: draft.categoria.trim() || (tipo === 'receita' ? 'Outras Entradas' : 'Outros'),
       subcategoria: draft.subcategoria.trim() || 'Diversos',
       formaPagamento: draft.formaPagamento || (tipo === 'receita' ? 'Pix' : 'Crédito'),
+      ...(isCreditExpense && draft.cartaoId ? { cartaoId: draft.cartaoId } : {}),
+      ...(isCreditExpense && draft.cartaoNome ? { cartaoNome: draft.cartaoNome.trim() } : {}),
       parcelaAtual: parcelaNum,
       totalParcelas,
       valor: parcelaValor,
@@ -193,6 +198,239 @@ export function expandInstallments(
   }
 
   return entries;
+}
+
+function normalizeSearchToken(value: string): string {
+  return value
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .trim();
+}
+
+export function normalizeCreditCards(
+  cards: CreditCardConfig[],
+  preferredDefaultId?: string
+): CreditCardConfig[] {
+  const cleaned = cards
+    .filter((c) => c && c.nome && c.nome.trim())
+    .map((c) => ({
+      id: c.id,
+      nome: c.nome.trim(),
+      diaFechamento: Math.max(1, Math.min(31, Math.round(Number(c.diaFechamento) || 1))),
+      diaVencimento: Math.max(1, Math.min(31, Math.round(Number(c.diaVencimento) || 1))),
+      padrao: Boolean(c.padrao),
+    }));
+
+  if (cleaned.length === 0) return [];
+
+  let defaultId = preferredDefaultId && cleaned.some((c) => c.id === preferredDefaultId)
+    ? preferredDefaultId
+    : cleaned.find((c) => c.padrao)?.id || cleaned[0].id;
+
+  return cleaned.map((c) => ({
+    ...c,
+    padrao: c.id === defaultId,
+  }));
+}
+
+export function validateCreditCard(
+  input: { nome?: string; diaFechamento?: number; diaVencimento?: number },
+  existingCards: CreditCardConfig[] = [],
+  editingId?: string
+): string[] {
+  const errors: string[] = [];
+  const nome = (input.nome || '').trim();
+  if (!nome) {
+    errors.push('Informe o nome do cartão (ex.: Nubank, Itaú).');
+  } else {
+    const normName = normalizeSearchToken(nome);
+    const duplicate = existingCards.some(
+      (c) => c.id !== editingId && normalizeSearchToken(c.nome) === normName
+    );
+    if (duplicate) {
+      errors.push(`Já existe um cartão cadastrado com o nome "${nome}".`);
+    }
+  }
+
+  const fech = Number(input.diaFechamento);
+  if (!Number.isInteger(fech) || fech < 1 || fech > 31) {
+    errors.push('Dia de fechamento deve ser um número inteiro entre 1 e 31.');
+  }
+
+  const venc = Number(input.diaVencimento);
+  if (!Number.isInteger(venc) || venc < 1 || venc > 31) {
+    errors.push('Dia de vencimento deve ser um número inteiro entre 1 e 31.');
+  }
+
+  return errors;
+}
+
+export function getDefaultCreditCard(cards: CreditCardConfig[]): CreditCardConfig | null {
+  if (!cards || cards.length === 0) return null;
+  return cards.find((c) => c.padrao) || cards[0];
+}
+
+function textMentionsCardName(haystackNorm: string, cardNameNorm: string): boolean {
+  if (!haystackNorm || !cardNameNorm) return false;
+  if (haystackNorm === cardNameNorm) return true;
+  const escaped = cardNameNorm.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const boundaryRegex = new RegExp(`(^|[^a-z0-9])${escaped}($|[^a-z0-9])`, 'i');
+  return boundaryRegex.test(haystackNorm);
+}
+
+export function resolveCreditCard(
+  cards: CreditCardConfig[],
+  options?: { cartaoId?: string; cartaoNome?: string; rawText?: string }
+): CreditCardConfig | null {
+  if (!cards || cards.length === 0) return null;
+
+  if (options?.cartaoId) {
+    const byId = cards.find((c) => c.id === options.cartaoId);
+    if (byId) return byId;
+  }
+
+  const sortedByLength = [...cards].sort((a, b) => b.nome.length - a.nome.length);
+
+  if (options?.cartaoNome && options.cartaoNome.trim()) {
+    const normMention = normalizeSearchToken(options.cartaoNome);
+    const exact = sortedByLength.find((c) => normalizeSearchToken(c.nome) === normMention);
+    if (exact) return exact;
+
+    const partial = sortedByLength.find((c) => {
+      const cn = normalizeSearchToken(c.nome);
+      return (
+        textMentionsCardName(normMention, cn) ||
+        textMentionsCardName(cn, normMention)
+      );
+    });
+    if (partial) return partial;
+  }
+
+  if (options?.rawText && options.rawText.trim()) {
+    const normText = normalizeSearchToken(options.rawText);
+    const matched = sortedByLength.find((c) =>
+      textMentionsCardName(normText, normalizeSearchToken(c.nome))
+    );
+    if (matched) return matched;
+  }
+
+  return getDefaultCreditCard(cards);
+}
+
+/**
+ * Regra de cálculo de competência da fatura de cartão de crédito:
+ * - Se diaCompra >= diaFechamento -> entra no próximo ciclo (+1 mês)
+ * - Se diaVencimento < diaFechamento -> fatura fecha no fim de um mês e vence no início do seguinte (+1 mês para cair no mês de pagamento)
+ */
+export function calculateCreditCardCompetencia(
+  dataCompra: string,
+  card: Pick<CreditCardConfig, 'diaFechamento' | 'diaVencimento'> | null | undefined
+): string {
+  const match = /^(\d{4}-\d{2})-(\d{2})$/.exec(dataCompra || '');
+  if (!match) return getCurrentCompetencia();
+
+  const baseComp = match[1];
+  const diaCompra = Number(match[2]);
+  if (!card) return baseComp;
+
+  const cycleOffset = diaCompra >= card.diaFechamento ? 1 : 0;
+  const dueMonthOffset = card.diaVencimento < card.diaFechamento ? 1 : 0;
+  return addMonthsToCompetencia(baseComp, cycleOffset + dueMonthOffset);
+}
+
+export function calculateCompetenciaForLancamento(params: {
+  dataCompra: string;
+  formaPagamento: FormaPagamento;
+  tipo?: TipoLancamento;
+  card?: Pick<CreditCardConfig, 'diaFechamento' | 'diaVencimento'> | null;
+}): string {
+  const match = /^(\d{4}-\d{2})-\d{2}$/.exec(params.dataCompra || '');
+  const baseComp = match ? match[1] : getCurrentCompetencia();
+
+  if (params.tipo === 'receita' || params.formaPagamento !== 'Crédito') {
+    return baseComp;
+  }
+  return calculateCreditCardCompetencia(params.dataCompra, params.card);
+}
+
+export function applyCardBillingToDraft(
+  draft: ParsedExpenseDraft,
+  cards: CreditCardConfig[],
+  rawText?: string
+): ParsedExpenseDraft {
+  const isReceita = draft.tipo === 'receita';
+  if (isReceita) {
+    return {
+      ...draft,
+      cartaoId: undefined,
+      cartaoNome: undefined,
+      competencia: calculateCompetenciaForLancamento({
+        dataCompra: draft.dataCompra,
+        formaPagamento: draft.formaPagamento,
+        tipo: 'receita',
+      }),
+    };
+  }
+
+  // If user mentioned a registered card name in text/voice, ensure Crédito is selected unless they explicitly said débito/pix/etc.
+  const matchedExplicitCard =
+    draft.cartaoNome || rawText
+      ? cards
+          .slice()
+          .sort((a, b) => b.nome.length - a.nome.length)
+          .find((c) => {
+            const cn = normalizeSearchToken(c.nome);
+            return (
+              (draft.cartaoNome &&
+                (normalizeSearchToken(draft.cartaoNome) === cn ||
+                  textMentionsCardName(normalizeSearchToken(draft.cartaoNome), cn))) ||
+              (rawText && textMentionsCardName(normalizeSearchToken(rawText), cn))
+            );
+          }) || null
+      : null;
+
+  const effectiveForma: FormaPagamento =
+    draft.formaPagamento === 'Crédito'
+      ? 'Crédito'
+      : matchedExplicitCard &&
+        rawText &&
+        !/\b(debito|débito|pix|dinheiro|boleto|transferencia|transferência)\b/i.test(rawText)
+      ? 'Crédito'
+      : draft.formaPagamento;
+
+  if (effectiveForma !== 'Crédito') {
+    return {
+      ...draft,
+      formaPagamento: effectiveForma,
+      cartaoId: undefined,
+      cartaoNome: undefined,
+      competencia: calculateCompetenciaForLancamento({
+        dataCompra: draft.dataCompra,
+        formaPagamento: effectiveForma,
+        tipo: 'despesa',
+      }),
+    };
+  }
+
+  const card = matchedExplicitCard || resolveCreditCard(cards, {
+    cartaoId: draft.cartaoId,
+    cartaoNome: draft.cartaoNome,
+    rawText,
+  });
+
+  return {
+    ...draft,
+    formaPagamento: 'Crédito',
+    cartaoId: card?.id,
+    cartaoNome: card?.nome,
+    competencia: calculateCompetenciaForLancamento({
+      dataCompra: draft.dataCompra,
+      formaPagamento: 'Crédito',
+      tipo: 'despesa',
+      card,
+    }),
+  };
 }
 
 export function validateExpenseDraft(draft: Partial<ParsedExpenseDraft>): string[] {
@@ -691,6 +929,271 @@ export function computeDashboardMetrics(
   };
 }
 
+export function getDaysInCompetencia(competencia: string): number {
+  const match = /^(\d{4})-(\d{2})$/.exec(competencia);
+  if (!match) return 30;
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  return new Date(year, month, 0).getDate();
+}
+
+export type PaymentMethodBucket =
+  | 'Crédito'
+  | 'Pix'
+  | 'Débito'
+  | 'Dinheiro'
+  | 'Boleto/Transferência';
+
+export interface PaymentMethodSummary {
+  forma: PaymentMethodBucket;
+  total: number;
+  count: number;
+  percentage: number;
+  color: string;
+}
+
+const PAYMENT_METHOD_COLORS: Record<PaymentMethodBucket, string> = {
+  Crédito: '#0F766E',
+  Pix: '#0284C7',
+  Débito: '#D97706',
+  Dinheiro: '#059669',
+  'Boleto/Transferência': '#6366F1',
+};
+
+function normalizePaymentBucket(forma: FormaPagamento | string): PaymentMethodBucket {
+  if (forma === 'Crédito') return 'Crédito';
+  if (forma === 'Pix') return 'Pix';
+  if (forma === 'Débito') return 'Débito';
+  if (forma === 'Dinheiro') return 'Dinheiro';
+  return 'Boleto/Transferência';
+}
+
+export function computePaymentMethodBreakdown(
+  lancamentos: Lancamento[],
+  competencia: string
+): PaymentMethodSummary[] {
+  const monthDespesas = lancamentos.filter(
+    (l) => l.competencia === competencia && l.tipo !== 'receita'
+  );
+  const totalDespesas = roundCents(monthDespesas.reduce((sum, item) => sum + item.valor, 0));
+
+  const map = new Map<PaymentMethodBucket, { total: number; count: number }>();
+  for (const item of monthDespesas) {
+    const bucket = normalizePaymentBucket(item.formaPagamento);
+    const curr = map.get(bucket) || { total: 0, count: 0 };
+    curr.total = roundCents(curr.total + item.valor);
+    curr.count += 1;
+    map.set(bucket, curr);
+  }
+
+  return Array.from(map.entries())
+    .sort((a, b) => b[1].total - a[1].total)
+    .map(([forma, stats]) => ({
+      forma,
+      total: stats.total,
+      count: stats.count,
+      percentage: totalDespesas > 0 ? roundCents((stats.total / totalDespesas) * 100) : 0,
+      color: PAYMENT_METHOD_COLORS[forma],
+    }));
+}
+
+export interface DailySpendingPacePoint {
+  dia: number;
+  label: string;
+  atualAcumulado: number;
+  anteriorAcumulado: number;
+  atualDia: number;
+  anteriorDia: number;
+}
+
+export interface DailySpendingPaceResult {
+  points: DailySpendingPacePoint[];
+  totalAtual: number;
+  totalAnterior: number;
+  competenciaAnterior: string;
+  diferenca: number;
+}
+
+function extractClampedDay(isoDate: string, maxDay: number): number {
+  const match = /^\d{4}-\d{2}-(\d{2})$/.exec(isoDate || '');
+  const day = match ? Number(match[1]) : 1;
+  return Math.max(1, Math.min(maxDay, Number.isFinite(day) ? day : 1));
+}
+
+export function computeDailySpendingPace(
+  lancamentos: Lancamento[],
+  competencia: string
+): DailySpendingPaceResult {
+  const prevComp = addMonthsToCompetencia(competencia, -1);
+  const daysInCurrent = getDaysInCompetencia(competencia);
+  const daysInPrev = getDaysInCompetencia(prevComp);
+
+  const currentDaily = new Array<number>(daysInCurrent + 1).fill(0);
+  const prevDaily = new Array<number>(daysInCurrent + 1).fill(0);
+
+  for (const item of lancamentos) {
+    if (item.tipo === 'receita') continue;
+    if (item.competencia === competencia) {
+      const day = extractClampedDay(item.dataCompra, daysInCurrent);
+      currentDaily[day] = roundCents(currentDaily[day] + item.valor);
+    } else if (item.competencia === prevComp) {
+      const rawDay = extractClampedDay(item.dataCompra, daysInPrev);
+      const mappedDay = Math.min(rawDay, daysInCurrent);
+      prevDaily[mappedDay] = roundCents(prevDaily[mappedDay] + item.valor);
+    }
+  }
+
+  const points: DailySpendingPacePoint[] = [];
+  let runningCurrent = 0;
+  let runningPrev = 0;
+
+  for (let dia = 1; dia <= daysInCurrent; dia++) {
+    runningCurrent = roundCents(runningCurrent + currentDaily[dia]);
+    runningPrev = roundCents(runningPrev + prevDaily[dia]);
+    points.push({
+      dia,
+      label: String(dia).padStart(2, '0'),
+      atualAcumulado: runningCurrent,
+      anteriorAcumulado: runningPrev,
+      atualDia: currentDaily[dia],
+      anteriorDia: prevDaily[dia],
+    });
+  }
+
+  return {
+    points,
+    totalAtual: runningCurrent,
+    totalAnterior: runningPrev,
+    competenciaAnterior: prevComp,
+    diferenca: roundCents(runningCurrent - runningPrev),
+  };
+}
+
+export function getAvailableCompetencias(lancamentos: Lancamento[]): string[] {
+  const set = new Set<string>();
+  for (const item of lancamentos) {
+    if (/^\d{4}-\d{2}$/.test(item.competencia)) {
+      set.add(item.competencia);
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
+export interface MonthlyEvolutionPoint {
+  competencia: string;
+  label: string;
+  fullLabel: string;
+  recebido: number;
+  custo: number;
+  saldo: number;
+  receitasCount: number;
+  despesasCount: number;
+}
+
+export function computeMonthlyEvolution(
+  lancamentos: Lancamento[],
+  selectedCompetencias: string[]
+): MonthlyEvolutionPoint[] {
+  const uniqueSorted = Array.from(
+    new Set(selectedCompetencias.filter((c) => /^\d{4}-\d{2}$/.test(c)))
+  ).sort((a, b) => a.localeCompare(b));
+
+  return uniqueSorted.map((comp) => {
+    let recebido = 0;
+    let custo = 0;
+    let receitasCount = 0;
+    let despesasCount = 0;
+
+    for (const item of lancamentos) {
+      if (item.competencia !== comp) continue;
+      if (item.tipo === 'receita') {
+        recebido = roundCents(recebido + item.valor);
+        receitasCount += 1;
+      } else {
+        custo = roundCents(custo + item.valor);
+        despesasCount += 1;
+      }
+    }
+
+    return {
+      competencia: comp,
+      label: formatCompetenciaShort(comp),
+      fullLabel: formatCompetenciaLabel(comp),
+      recebido,
+      custo,
+      saldo: roundCents(recebido - custo),
+      receitasCount,
+      despesasCount,
+    };
+  });
+}
+
+export interface CategoryVariationItem {
+  categoria: string;
+  color: string;
+  valorAtual: number;
+  valorReferencia: number;
+  variacaoReais: number;
+  variacaoPct: number | null; // null quando referencia === 0 e atual > 0
+  status: 'reducao' | 'aumento' | 'estavel' | 'novo';
+}
+
+export function computeCategoryVariation(
+  lancamentos: Lancamento[],
+  currentComp: string,
+  referenceComp: string
+): CategoryVariationItem[] {
+  const currentMap = new Map<string, number>();
+  const refMap = new Map<string, number>();
+
+  for (const item of lancamentos) {
+    if (item.tipo === 'receita') continue;
+    const cat = item.categoria || 'Outros';
+    if (item.competencia === currentComp) {
+      currentMap.set(cat, roundCents((currentMap.get(cat) || 0) + item.valor));
+    } else if (item.competencia === referenceComp) {
+      refMap.set(cat, roundCents((refMap.get(cat) || 0) + item.valor));
+    }
+  }
+
+  const allCategories = Array.from(new Set([...currentMap.keys(), ...refMap.keys()]));
+
+  return allCategories
+    .map((categoria, idx) => {
+      const valorAtual = currentMap.get(categoria) || 0;
+      const valorReferencia = refMap.get(categoria) || 0;
+      const variacaoReais = roundCents(valorAtual - valorReferencia);
+
+      let variacaoPct: number | null = 0;
+      let status: CategoryVariationItem['status'] = 'estavel';
+
+      if (valorReferencia === 0 && valorAtual > 0) {
+        variacaoPct = null;
+        status = 'novo';
+      } else if (valorReferencia > 0) {
+        variacaoPct = roundCents((variacaoReais / valorReferencia) * 100);
+        if (variacaoReais < -0.01) {
+          status = 'reducao';
+        } else if (variacaoReais > 0.01) {
+          status = 'aumento';
+        } else {
+          status = 'estavel';
+        }
+      }
+
+      return {
+        categoria,
+        color: getCategoryColor(categoria, idx),
+        valorAtual,
+        valorReferencia,
+        variacaoReais,
+        variacaoPct,
+        status,
+      };
+    })
+    .sort((a, b) => Math.max(b.valorAtual, b.valorReferencia) - Math.max(a.valorAtual, a.valorReferencia));
+}
+
 export interface LancamentoFilterOptions {
   competencia?: string | 'todos';
   tipo?: TipoLancamento | 'todos';
@@ -735,6 +1238,7 @@ export function filterLancamentos(
           item.categoria,
           item.subcategoria,
           item.formaPagamento,
+          item.cartaoNome || '',
           item.descricaoExtrato || '',
           item.tipo === 'receita' ? 'recebimento entrada receita' : 'despesa custo saida',
         ]
