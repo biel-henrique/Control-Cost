@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
   ArrowDownLeft,
+  ArrowLeftRight,
   ArrowUpRight,
   Ban,
   Check,
@@ -14,6 +15,7 @@ import {
   Info,
   Landmark,
   Loader2,
+  RotateCcw,
   ShieldAlert,
   Sparkles,
   Upload,
@@ -23,10 +25,15 @@ import {
   FORMAS_PAGAMENTO,
   getCategoriesForTipo,
   getSubcategoriesFor,
+  type AccountTransferRecord,
+  type BankAccountConfig,
   type BankStatementLine,
   type CreditCardConfig,
   type FormaPagamento,
+  type InvoiceCardSummary,
+  type InvoicePaymentRecord,
   type Lancamento,
+  type ReconciliationMatch,
   type ReconciliationResult,
   type ReconciliationUpdateItem,
   type StatementOnlyItem,
@@ -34,22 +41,29 @@ import {
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
+  computeCardInvoiceSummary,
   computePendingReconciliationSummary,
   computeStatementBalance,
+  detectCardPaymentSuggestion,
+  detectInternalTransferSuggestion,
   detectStatementFileKind,
   filterPendingForReconciliation,
+  findCrossAccountMatchesForOnlyInStatement,
   formatBRL,
   formatCompetenciaLabel,
   formatCompetenciaShort,
   formatCompetenciaSlash,
   formatDateBR,
   formatSignedBRL,
+  getDefaultBankAccount,
   getDefaultCreditCard,
   getReconciliationInvoiceCompetencia,
   hasCentsRoundingDifference,
   parseBankStatementText,
   parseOfxStatement,
   roundCents,
+  suggestInvoiceCompetenciaFromDate,
+  type CrossAccountCandidate,
   type ReconciliationDocType,
 } from '../utils/finance';
 import {
@@ -58,6 +72,12 @@ import {
 } from '../utils/seedData';
 import { extractStatementWithAI, reconcileStatementWithAI } from '../lib/aiClient';
 import { BankAnalysisAlertPanel } from './BankAnalysisAlertPanel';
+import {
+  InvoiceStatusBadge,
+  InvoiceStatusDetailModal,
+  QuitarFaturaSheet,
+} from './InvoicePaymentModal';
+import { AccountTransferModal } from './AccountTransferModal';
 
 interface UploadedFileMeta {
   name: string;
@@ -112,6 +132,8 @@ interface EditableStatementOnlyItem extends StatementOnlyItem {
   observacao: string;
   cartaoId?: string;
   cartaoNome?: string;
+  accountId?: string;
+  accountNome?: string;
 }
 
 interface ReconciliationViewProps {
@@ -119,14 +141,46 @@ interface ReconciliationViewProps {
   competencia: string;
   userApiKey: string;
   creditCards?: CreditCardConfig[];
+  bankAccounts?: BankAccountConfig[];
+  invoicePayments?: InvoicePaymentRecord[];
+  accountTransfers?: AccountTransferRecord[];
+  userDisplayName?: string;
   onChangeCompetencia: (comp: string) => void;
   onApplyReconciliation: (
     updates: ReconciliationUpdateItem[],
     newEntries: Omit<Lancamento, 'id'>[],
     meta?: { ignoredCount?: number; emAnaliseCount?: number }
   ) => Promise<void>;
+  onRecordInvoicePayment: (params: {
+    card: Pick<CreditCardConfig, 'id' | 'nome'>;
+    competencia: string;
+    valor: number;
+    dataPagamento: string;
+    descricaoExtrato: string;
+  }) => Promise<void>;
+  onUndoInvoicePayment: (paymentId: string, entryId?: string) => Promise<void>;
+  onRecordAccountTransfer?: (transfer: Omit<AccountTransferRecord, 'id'>) => Promise<void>;
+  onUndoAccountTransfer?: (transferId: string) => Promise<void>;
   onUpdateLancamento: (id: string, patch: Partial<Omit<Lancamento, 'id'>>) => Promise<void>;
   onNavigateSettings: () => void;
+}
+
+interface SettledInvoiceNotice {
+  statementLineId: string;
+  cardNome: string;
+  competencia: string;
+  valor: number;
+  descricaoExtrato: string;
+}
+
+interface RecordedTransferNotice {
+  statementLineId: string;
+  tipoMovimento: 'saida' | 'entrada';
+  origemNome: string;
+  destinoNome?: string;
+  valor: number;
+  data: string;
+  descricaoExtrato: string;
 }
 
 export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
@@ -134,8 +188,16 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   competencia,
   userApiKey,
   creditCards = [],
+  bankAccounts = [],
+  invoicePayments = [],
+  accountTransfers = [],
+  userDisplayName,
   onChangeCompetencia,
   onApplyReconciliation,
+  onRecordInvoicePayment,
+  onUndoInvoicePayment,
+  onRecordAccountTransfer,
+  onUndoAccountTransfer,
   onUpdateLancamento,
   onNavigateSettings,
 }) => {
@@ -156,11 +218,31 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
   const [result, setResult] = useState<ReconciliationResult | null>(null);
   const [selectedMatchIds, setSelectedMatchIds] = useState<Record<string, boolean>>({});
   const [editableOnlyItems, setEditableOnlyItems] = useState<EditableStatementOnlyItem[]>([]);
+  const [settledInvoices, setSettledInvoices] = useState<SettledInvoiceNotice[]>([]);
+  const [recordedTransfers, setRecordedTransfers] = useState<RecordedTransferNotice[]>([]);
+  const [undoingTransferId, setUndoingTransferId] = useState<string | null>(null);
+  const [quitarTarget, setQuitarTarget] = useState<{
+    item: EditableStatementOnlyItem;
+    suggestedCardId: string;
+    suggestedCompetencia: string;
+  } | null>(null);
+  const [transferTarget, setTransferTarget] = useState<{
+    item: EditableStatementOnlyItem;
+    suggestedCounterpartId: string;
+  } | null>(null);
+  const [inspectInvoiceTarget, setInspectInvoiceTarget] = useState<{
+    cardId: string;
+    competencia: string;
+  } | null>(null);
   const defaultCard = useMemo(() => getDefaultCreditCard(creditCards), [creditCards]);
+  const defaultAccount = useMemo(() => getDefaultBankAccount(bankAccounts), [bankAccounts]);
 
   const [docType, setDocType] = useState<ReconciliationDocType>('conta');
   const [selectedCardId, setSelectedCardId] = useState<string>(
     () => defaultCard?.id || creditCards[0]?.id || ''
+  );
+  const [selectedAccountId, setSelectedAccountId] = useState<string>(
+    () => defaultAccount?.id || bankAccounts[0]?.id || ''
   );
 
   useEffect(() => {
@@ -173,15 +255,71 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     }
   }, [creditCards, defaultCard, selectedCardId]);
 
+  useEffect(() => {
+    if (bankAccounts.length === 0) {
+      if (selectedAccountId) setSelectedAccountId('');
+      return;
+    }
+    if (!selectedAccountId || !bankAccounts.some((a) => a.id === selectedAccountId)) {
+      setSelectedAccountId(defaultAccount?.id || bankAccounts[0].id);
+    }
+  }, [bankAccounts, defaultAccount, selectedAccountId]);
+
   const selectedCard = useMemo(
     () => creditCards.find((c) => c.id === selectedCardId) || defaultCard || null,
     [creditCards, selectedCardId, defaultCard]
   );
 
-  const originSummary = useMemo(
-    () => computePendingReconciliationSummary(lancamentos, competencia, creditCards),
-    [lancamentos, competencia, creditCards]
+  const selectedAccount = useMemo(
+    () => bankAccounts.find((a) => a.id === selectedAccountId) || defaultAccount || null,
+    [bankAccounts, selectedAccountId, defaultAccount]
   );
+
+  const originSummary = useMemo(
+    () =>
+      computePendingReconciliationSummary(
+        lancamentos,
+        competencia,
+        creditCards,
+        bankAccounts
+      ),
+    [lancamentos, competencia, creditCards, bankAccounts]
+  );
+
+  const monthTransfers = useMemo(
+    () => accountTransfers.filter((t) => t.competencia === competencia),
+    [accountTransfers, competencia]
+  );
+
+  const invoiceSummaryByCardId = useMemo(() => {
+    const map = new Map<string, InvoiceCardSummary>();
+    for (const entry of originSummary.cards) {
+      map.set(
+        entry.card.id,
+        computeCardInvoiceSummary({
+          lancamentos,
+          card: entry.card,
+          allCards: creditCards,
+          competencia: entry.competenciaFatura,
+          invoicePayments,
+        })
+      );
+    }
+    return map;
+  }, [originSummary.cards, lancamentos, creditCards, invoicePayments]);
+
+  const inspectedInvoiceSummary = useMemo(() => {
+    if (!inspectInvoiceTarget) return null;
+    const card = creditCards.find((c) => c.id === inspectInvoiceTarget.cardId);
+    if (!card) return null;
+    return computeCardInvoiceSummary({
+      lancamentos,
+      card,
+      allCards: creditCards,
+      competencia: inspectInvoiceTarget.competencia,
+      invoicePayments,
+    });
+  }, [inspectInvoiceTarget, creditCards, lancamentos, invoicePayments]);
 
   const pendingForTarget = useMemo(
     () =>
@@ -189,8 +327,10 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
         docType,
         cardId: selectedCard?.id,
         creditCards,
+        accountId: selectedAccount?.id,
+        bankAccounts,
       }),
-    [lancamentos, competencia, docType, selectedCard, creditCards]
+    [lancamentos, competencia, docType, selectedCard, creditCards, selectedAccount, bankAccounts]
   );
 
   const activeInvoiceMapping = useMemo(
@@ -205,21 +345,35 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
 
   const activeOriginLabel =
     docType === 'conta'
-      ? 'Conta'
+      ? selectedAccount
+        ? `Conta ${selectedAccount.nome}`
+        : 'Conta'
       : selectedCard
       ? activeInvoiceMapping.shiftsToNextMonth
         ? `Fatura ${selectedCard.nome} (${formatCompetenciaShort(activeTargetCompetencia)})`
         : `Fatura ${selectedCard.nome}`
       : 'Fatura de Cartão';
 
-  const handleSelectOrigin = (nextDocType: ReconciliationDocType, nextCardId?: string) => {
+  const handleSelectOrigin = (
+    nextDocType: ReconciliationDocType,
+    nextCardId?: string,
+    nextAccountId?: string
+  ) => {
     setDocType(nextDocType);
-    if (nextDocType === 'cartao' && nextCardId) {
+    if (nextDocType === 'conta') {
+      if (nextAccountId) {
+        setSelectedAccountId(nextAccountId);
+      } else if (!selectedAccountId && (defaultAccount || bankAccounts[0])) {
+        setSelectedAccountId(defaultAccount?.id || bankAccounts[0].id);
+      }
+    } else if (nextDocType === 'cartao' && nextCardId) {
       setSelectedCardId(nextCardId);
     } else if (nextDocType === 'cartao' && !selectedCardId && (defaultCard || creditCards[0])) {
       setSelectedCardId(defaultCard?.id || creditCards[0].id);
     }
     setResult(null);
+    setSettledInvoices([]);
+    setRecordedTransfers([]);
     setError(null);
   };
 
@@ -480,6 +634,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       });
 
       setResult(aiResult);
+      setSettledInvoices([]);
+      setRecordedTransfers([]);
       const matchMap: Record<string, boolean> = {};
       for (const m of aiResult.matched) {
         matchMap[m.lancamentoId] = true;
@@ -503,13 +659,15 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             forma =
               suggested && suggested !== 'Crédito'
                 ? suggested
-                : tipo === 'receita'
-                ? 'Pix'
                 : 'Pix';
           }
 
           const attachCard =
             tipo !== 'receita' && forma === 'Crédito' ? selectedCard || defaultCard : null;
+          const attachAccount =
+            tipo === 'receita' || forma !== 'Crédito'
+              ? (docType === 'conta' ? selectedAccount : defaultAccount) || defaultAccount
+              : null;
 
           return {
             ...item,
@@ -524,6 +682,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
             observacao: '',
             cartaoId: attachCard?.id,
             cartaoNome: attachCard?.nome,
+            accountId: attachAccount?.id,
+            accountNome: attachAccount?.nome,
           };
         })
       );
@@ -548,6 +708,12 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
           id: m.lancamentoId,
           descricaoExtrato: m.descricaoExtrato,
           ...(needsCentsAdjustment ? { valorAjustado: roundCents(m.valorExtrato) } : {}),
+          ...(m.crossAccountCorrected && m.targetAccountId
+            ? { accountId: m.targetAccountId }
+            : {}),
+          ...(m.crossAccountCorrected && m.targetAccountNome
+            ? { accountNome: m.targetAccountNome }
+            : {}),
         };
       });
 
@@ -563,6 +729,11 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
         const forma: FormaPagamento = item.formaPagamento || (tipo === 'receita' ? 'Pix' : 'Crédito');
         const isCreditExpense = tipo !== 'receita' && forma === 'Crédito';
         const cleanObs = item.observacao.trim();
+        const fallbackAcc = docType === 'conta' ? selectedAccount || defaultAccount : defaultAccount;
+        const resolvedAccId = !isCreditExpense ? item.accountId || fallbackAcc?.id : undefined;
+        const resolvedAccNome = !isCreditExpense
+          ? item.accountNome || fallbackAcc?.nome
+          : undefined;
 
         return {
           tipo,
@@ -583,6 +754,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
           formaPagamento: forma,
           ...(isCreditExpense && item.cartaoId ? { cartaoId: item.cartaoId } : {}),
           ...(isCreditExpense && item.cartaoNome ? { cartaoNome: item.cartaoNome } : {}),
+          ...(!isCreditExpense && resolvedAccId ? { accountId: resolvedAccId } : {}),
+          ...(!isCreditExpense && resolvedAccNome ? { accountNome: resolvedAccNome } : {}),
           parcelaAtual: 1,
           totalParcelas: 1,
           valor: Math.abs(Number(item.valor) || 0),
@@ -595,6 +768,14 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       });
 
     if (updates.length === 0 && newEntries.length === 0 && ignoredCount === 0) {
+      if (settledInvoices.length > 0 || recordedTransfers.length > 0) {
+        setResult(null);
+        setEditableOnlyItems([]);
+        setSettledInvoices([]);
+        setRecordedTransfers([]);
+        setOpenTooltipId(null);
+        return;
+      }
       setError('Selecione ao menos um item conciliado ou defina a ação para os itens do extrato.');
       return;
     }
@@ -605,6 +786,8 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
       await onApplyReconciliation(updates, newEntries, { ignoredCount, emAnaliseCount });
       setResult(null);
       setEditableOnlyItems([]);
+      setSettledInvoices([]);
+      setRecordedTransfers([]);
       setOpenTooltipId(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Erro ao gravar conciliação.');
@@ -613,11 +796,152 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
     }
   };
 
+  const handleConfirmQuitarFatura = async (params: {
+    statementLineId: string;
+    card: CreditCardConfig;
+    competencia: string;
+    valor: number;
+    dataPagamento: string;
+    descricaoExtrato: string;
+  }) => {
+    await onRecordInvoicePayment({
+      card: { id: params.card.id, nome: params.card.nome },
+      competencia: params.competencia,
+      valor: params.valor,
+      dataPagamento: params.dataPagamento,
+      descricaoExtrato: params.descricaoExtrato,
+    });
+    setEditableOnlyItems((prev) =>
+      prev.filter((item) => item.statementLineId !== params.statementLineId)
+    );
+    setSettledInvoices((prev) => [
+      ...prev,
+      {
+        statementLineId: params.statementLineId,
+        cardNome: params.card.nome,
+        competencia: params.competencia,
+        valor: params.valor,
+        descricaoExtrato: params.descricaoExtrato,
+      },
+    ]);
+  };
+
+  const handleConfirmAccountTransfer = async (params: {
+    statementLineId: string;
+    data: string;
+    valor: number;
+    tipoMovimento: 'saida' | 'entrada';
+    origemAccount: BankAccountConfig;
+    destinoAccount: BankAccountConfig | null;
+    descricaoExtrato: string;
+  }) => {
+    if (!onRecordAccountTransfer) return;
+    await onRecordAccountTransfer({
+      competencia: params.data.slice(0, 7) || competencia,
+      data: params.data,
+      valor: roundCents(params.valor),
+      tipoMovimento: params.tipoMovimento,
+      origemAccountId: params.origemAccount.id,
+      origemAccountNome: params.origemAccount.nome,
+      ...(params.destinoAccount
+        ? {
+            destinoAccountId: params.destinoAccount.id,
+            destinoAccountNome: params.destinoAccount.nome,
+          }
+        : { destinoAccountNome: 'Outra conta própria' }),
+      descricaoExtrato: params.descricaoExtrato,
+      criadoEm: new Date().toISOString(),
+    });
+    setEditableOnlyItems((prev) =>
+      prev.filter((item) => item.statementLineId !== params.statementLineId)
+    );
+    setRecordedTransfers((prev) => [
+      ...prev,
+      {
+        statementLineId: params.statementLineId,
+        tipoMovimento: params.tipoMovimento,
+        origemNome: params.origemAccount.nome,
+        destinoNome: params.destinoAccount?.nome || 'Outra conta própria',
+        valor: params.valor,
+        data: params.data,
+        descricaoExtrato: params.descricaoExtrato,
+      },
+    ]);
+  };
+
+  const handleCrossAccountMove = (
+    item: EditableStatementOnlyItem,
+    candidate: CrossAccountCandidate
+  ) => {
+    if (!selectedAccount) return;
+    const movedMatch: ReconciliationMatch = {
+      statementLineId: item.statementLineId,
+      lancamentoId: candidate.lancamento.id,
+      tipo: item.tipo,
+      descricaoExtrato: item.descricaoExtrato,
+      dataExtrato: item.dataCompra,
+      valorExtrato: candidate.valorExtrato,
+      valorAnterior: candidate.valorAnterior,
+      ajusteCentavos: candidate.ajusteCentavos,
+      diferencaCentavos: candidate.diferencaCentavos,
+      confianca: candidate.confianca,
+      motivo: candidate.motivo,
+      crossAccountCorrected: true,
+      previousAccountId: candidate.previousAccount?.id,
+      previousAccountNome: candidate.previousAccount?.nome,
+      targetAccountId: selectedAccount.id,
+      targetAccountNome: selectedAccount.nome,
+    };
+
+    setResult((prev) =>
+      prev
+        ? {
+            ...prev,
+            matched: [...prev.matched, movedMatch],
+            onlyInStatement: prev.onlyInStatement.filter(
+              (o) => o.statementLineId !== item.statementLineId
+            ),
+          }
+        : prev
+    );
+    setEditableOnlyItems((prev) =>
+      prev.filter((o) => o.statementLineId !== item.statementLineId)
+    );
+    setSelectedMatchIds((prev) => ({
+      ...prev,
+      [candidate.lancamento.id]: true,
+    }));
+  };
+
   const pendingById = useMemo(() => {
     const map = new Map<string, Lancamento>();
-    for (const l of pendingForTarget) map.set(l.id, l);
+    for (const l of lancamentos) map.set(l.id, l);
     return map;
-  }, [pendingForTarget]);
+  }, [lancamentos]);
+
+  const excludeMatchedIds = useMemo(
+    () => new Set((result?.matched || []).map((m) => m.lancamentoId)),
+    [result]
+  );
+
+  const crossAccountCandidates = useMemo(() => {
+    if (!result || docType !== 'conta' || !selectedAccount) return {};
+    return findCrossAccountMatchesForOnlyInStatement(
+      editableOnlyItems,
+      lancamentos,
+      selectedAccount,
+      bankAccounts,
+      excludeMatchedIds
+    );
+  }, [
+    result,
+    docType,
+    selectedAccount,
+    editableOnlyItems,
+    lancamentos,
+    bankAccounts,
+    excludeMatchedIds,
+  ]);
 
   const resultBalance = useMemo(() => {
     if (!result) return null;
@@ -682,85 +1006,156 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
           </div>
         </div>
 
-        {/* Pending Summary Chips by Origin (Conta + each Registered Credit Card) */}
+        {/* Pending Summary Chips by Origin (Each Bank Account + each Registered Credit Card) */}
         <div
           data-testid="pending-origin-chips"
           role="group"
           aria-label="Pendências do mês por origem"
           className="flex flex-wrap items-center gap-2"
         >
-          <button
-            type="button"
-            data-testid="origin-chip-conta"
-            aria-pressed={docType === 'conta'}
-            onClick={() => handleSelectOrigin('conta')}
-            className={`inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
-              docType === 'conta'
-                ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
-                : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
-            }`}
-          >
-            <Landmark className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
-            <span>Conta (Pix/Débito/Receitas)</span>
-            <span className="text-slate-400 dark:text-slate-500">·</span>
-            <span
-              className={`font-mono tabular-nums ${
-                originSummary.contaCount > 0
-                  ? docType === 'conta'
-                    ? 'text-teal-800 dark:text-teal-300 font-semibold'
-                    : 'text-slate-900 dark:text-white font-semibold'
-                  : 'text-slate-400 dark:text-slate-500'
+          {originSummary.accounts.length > 0 ? (
+            originSummary.accounts.map(({ account, count }) => {
+              const isSelected = docType === 'conta' && selectedAccount?.id === account.id;
+              return (
+                <button
+                  key={account.id}
+                  type="button"
+                  data-testid={`origin-chip-account-${account.id}`}
+                  aria-pressed={isSelected}
+                  onClick={() => handleSelectOrigin('conta', undefined, account.id)}
+                  className={`inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                    isSelected
+                      ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                  }`}
+                >
+                  <span
+                    className="h-2 w-2 rounded-xs shrink-0"
+                    style={{ backgroundColor: account.cor }}
+                    aria-hidden="true"
+                  />
+                  <span>{account.nome}</span>
+                  <span className="text-slate-400 dark:text-slate-500">·</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      count > 0
+                        ? isSelected
+                          ? 'text-teal-800 dark:text-teal-300 font-semibold'
+                          : 'text-slate-900 dark:text-white font-semibold'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    {count === 0
+                      ? 'Zerado'
+                      : `${count} ${count === 1 ? 'pendente' : 'pendentes'}`}
+                  </span>
+                </button>
+              );
+            })
+          ) : (
+            <button
+              type="button"
+              data-testid="origin-chip-conta"
+              aria-pressed={docType === 'conta'}
+              onClick={() => handleSelectOrigin('conta')}
+              className={`inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                docType === 'conta'
+                  ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
+                  : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
               }`}
             >
-              {originSummary.contaCount}{' '}
-              {originSummary.contaCount === 1 ? 'pendente' : 'pendentes'}
-            </span>
-          </button>
+              <Landmark className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+              <span>Conta (Pix/Débito/Receitas)</span>
+              <span className="text-slate-400 dark:text-slate-500">·</span>
+              <span
+                className={`font-mono tabular-nums ${
+                  originSummary.contaCount > 0
+                    ? docType === 'conta'
+                      ? 'text-teal-800 dark:text-teal-300 font-semibold'
+                      : 'text-slate-900 dark:text-white font-semibold'
+                    : 'text-slate-400 dark:text-slate-500'
+                }`}
+              >
+                {originSummary.contaCount}{' '}
+                {originSummary.contaCount === 1 ? 'pendente' : 'pendentes'}
+              </span>
+            </button>
+          )}
 
           {originSummary.cards.map(({ card, count, competenciaFatura, shiftsToNextMonth }) => {
             const isSelected = docType === 'cartao' && selectedCard?.id === card.id;
+            const invoiceSummary = invoiceSummaryByCardId.get(card.id);
             return (
-              <button
+              <div
                 key={card.id}
-                type="button"
-                data-testid={`origin-chip-card-${card.id}`}
-                aria-pressed={isSelected}
-                onClick={() => handleSelectOrigin('cartao', card.id)}
-                className={`inline-flex max-w-full flex-wrap items-center gap-x-1.5 gap-y-0.5 rounded-xl border px-3 py-1.5 text-xs font-medium transition-colors min-h-[36px] ${
+                className={`inline-flex max-w-full items-stretch rounded-xl border transition-colors overflow-hidden min-h-[36px] ${
                   isSelected
-                    ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60 text-teal-900 dark:text-teal-200 font-semibold'
-                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-slate-300 dark:hover:border-slate-700'
+                    ? 'border-teal-600 dark:border-teal-500 bg-teal-50 dark:bg-teal-950/60'
+                    : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-slate-900 hover:border-slate-300 dark:hover:border-slate-700'
                 }`}
               >
-                <CreditCard className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
-                <span>{card.nome}</span>
-                {shiftsToNextMonth && (
-                  <>
-                    <span className="text-slate-400 dark:text-slate-500">·</span>
-                    <span
-                      className={
-                        isSelected
-                          ? 'text-teal-700 dark:text-teal-300'
-                          : 'text-slate-500 dark:text-slate-400'
-                      }
-                    >
-                      Fatura {formatCompetenciaShort(competenciaFatura)}
-                    </span>
-                  </>
-                )}
-                <span className="text-slate-400 dark:text-slate-500">·</span>
-                <span
-                  className={`font-mono tabular-nums ${
-                    count > 0
-                      ? isSelected
-                        ? 'text-teal-800 dark:text-teal-300 font-semibold'
-                        : 'text-slate-900 dark:text-white font-semibold'
-                      : 'text-slate-400 dark:text-slate-500'
+                <button
+                  type="button"
+                  data-testid={`origin-chip-card-${card.id}`}
+                  aria-pressed={isSelected}
+                  onClick={() => handleSelectOrigin('cartao', card.id)}
+                  className={`inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 px-3 py-1.5 text-xs font-medium ${
+                    isSelected
+                      ? 'text-teal-900 dark:text-teal-200 font-semibold'
+                      : 'text-slate-700 dark:text-slate-300'
                   }`}
                 >
-                  {count} {count === 1 ? 'pendente' : 'pendentes'}
-                </span>
-              </button>
+                  <CreditCard className="h-3.5 w-3.5 shrink-0 opacity-80" aria-hidden="true" />
+                  <span>{card.nome}</span>
+                  {shiftsToNextMonth && (
+                    <>
+                      <span className="text-slate-400 dark:text-slate-500">·</span>
+                      <span
+                        className={
+                          isSelected
+                            ? 'text-teal-700 dark:text-teal-300'
+                            : 'text-slate-500 dark:text-slate-400'
+                        }
+                      >
+                        Fatura {formatCompetenciaShort(competenciaFatura)}
+                      </span>
+                    </>
+                  )}
+                  <span className="text-slate-400 dark:text-slate-500">·</span>
+                  <span
+                    className={`font-mono tabular-nums ${
+                      count > 0
+                        ? isSelected
+                          ? 'text-teal-800 dark:text-teal-300 font-semibold'
+                          : 'text-slate-900 dark:text-white font-semibold'
+                        : 'text-slate-400 dark:text-slate-500'
+                    }`}
+                  >
+                    {count} {count === 1 ? 'pendente' : 'pendentes'}
+                  </span>
+                </button>
+
+                {invoiceSummary && (
+                  <button
+                    type="button"
+                    data-testid={`origin-chip-invoice-status-${card.id}`}
+                    aria-label={`Ver status da fatura ${card.nome} (${formatCompetenciaShort(competenciaFatura)})`}
+                    onClick={() =>
+                      setInspectInvoiceTarget({
+                        cardId: card.id,
+                        competencia: competenciaFatura,
+                      })
+                    }
+                    className={`inline-flex items-center px-2 py-1 border-l transition-colors hover:bg-slate-50 dark:hover:bg-slate-800/80 ${
+                      isSelected
+                        ? 'border-teal-200 dark:border-teal-800/70'
+                        : 'border-slate-200/80 dark:border-slate-800'
+                    }`}
+                  >
+                    <InvoiceStatusBadge status={invoiceSummary.status} compact />
+                  </button>
+                )}
+              </div>
             );
           })}
 
@@ -824,7 +1219,11 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               className="mt-0.5 text-xs text-slate-500 dark:text-slate-400"
             >
               {docType === 'conta'
-                ? 'Cruza entradas (salário, Pix recebido) e saídas à vista (Pix, débito, boletos) do mês'
+                ? selectedAccount
+                  ? `Cruza entradas e saídas à vista da conta ${selectedAccount.nome} em ${formatCompetenciaSlash(
+                      competencia
+                    )}`
+                  : 'Cruza entradas (salário, Pix recebido) e saídas à vista (Pix, débito, boletos) do mês'
                 : selectedCard
                 ? `Envie a fatura com vencimento em ${formatCompetenciaSlash(
                     activeTargetCompetencia
@@ -848,7 +1247,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
           </button>
         </div>
 
-        {/* Document Type Segmented Selector + Credit Card Selector */}
+        {/* Document Type Segmented Selector + Account / Credit Card Selector */}
         <div className="space-y-2.5">
           <div className="flex flex-col sm:flex-row sm:items-center gap-2.5">
             <div
@@ -860,7 +1259,7 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 type="button"
                 data-testid="doc-type-conta"
                 aria-pressed={docType === 'conta'}
-                onClick={() => handleSelectOrigin('conta')}
+                onClick={() => handleSelectOrigin('conta', undefined, selectedAccount?.id)}
                 className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-3.5 py-2 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
                   docType === 'conta'
                     ? 'bg-white dark:bg-slate-800 text-teal-800 dark:text-teal-300 shadow-xs'
@@ -885,6 +1284,40 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                 <span>Fatura de Cartão</span>
               </button>
             </div>
+
+            {docType === 'conta' && bankAccounts.length > 0 && (
+              <div className="flex items-center gap-2 w-full min-w-0 sm:w-auto">
+                <label
+                  htmlFor="reconcile-account-select"
+                  className="text-xs font-medium text-slate-600 dark:text-slate-400 shrink-0"
+                >
+                  Conta:
+                </label>
+                <select
+                  id="reconcile-account-select"
+                  data-testid="reconciliation-account-select"
+                  value={selectedAccount?.id || ''}
+                  onChange={(e) => {
+                    setSelectedAccountId(e.target.value);
+                    setResult(null);
+                    setSettledInvoices([]);
+                    setRecordedTransfers([]);
+                    setError(null);
+                  }}
+                  className="min-w-0 flex-1 max-w-full sm:flex-none sm:min-w-[200px] rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2 text-xs font-semibold text-slate-900 dark:text-white focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[40px]"
+                >
+                  {originSummary.accounts.map(({ account, count }) => (
+                    <option key={account.id} value={account.id}>
+                      {account.nome} (
+                      {count === 0
+                        ? 'zerado'
+                        : `${count} ${count === 1 ? 'pendente' : 'pendentes'}`}
+                      )
+                    </option>
+                  ))}
+                </select>
+              </div>
+            )}
 
             {docType === 'cartao' && (
               <div className="flex items-center gap-2 w-full min-w-0 sm:w-auto">
@@ -1380,6 +1813,18 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                                 · {isRec ? 'Entrada' : 'Custo'}
                               </span>
                             </p>
+                            {m.crossAccountCorrected && (
+                              <span
+                                data-testid={`cross-account-badge-${m.lancamentoId}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-teal-200/90 dark:border-teal-800/80 bg-teal-50 dark:bg-teal-950/60 px-1.5 py-0.5 text-[11px] font-medium text-teal-800 dark:text-teal-300"
+                              >
+                                <ArrowLeftRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+                                <span>
+                                  Conta ajustada: {m.previousAccountNome || 'Outra conta'} →{' '}
+                                  {m.targetAccountNome || selectedAccount?.nome}
+                                </span>
+                              </span>
+                            )}
                             {centsAdjusted && (
                               <span className="relative inline-flex items-center group">
                                 <button
@@ -1497,9 +1942,60 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               </div>
             </div>
 
+            {settledInvoices.length > 0 && (
+              <div
+                data-testid="settled-invoices-banner"
+                className="rounded-xl border border-emerald-200/90 dark:border-emerald-900/70 bg-emerald-50/70 dark:bg-emerald-950/30 px-3.5 py-2.5 space-y-1"
+              >
+                {settledInvoices.map((settled) => (
+                  <p
+                    key={settled.statementLineId}
+                    className="flex flex-wrap items-center gap-1.5 text-xs text-emerald-900 dark:text-emerald-200"
+                  >
+                    <Check className="h-3.5 w-3.5 text-emerald-700 dark:text-emerald-400 shrink-0" aria-hidden="true" />
+                    <span>
+                      Fatura <strong>{settled.cardNome}</strong> (
+                      {formatCompetenciaShort(settled.competencia)}) quitada com{' '}
+                      <strong className="font-mono tabular-nums">{formatBRL(settled.valor)}</strong>{' '}
+                      ({settled.descricaoExtrato}) · nenhuma despesa duplicada
+                    </span>
+                  </p>
+                ))}
+              </div>
+            )}
+
+            {recordedTransfers.length > 0 && (
+              <div
+                data-testid="recorded-transfers-banner"
+                className="rounded-xl border border-teal-200/90 dark:border-teal-900/70 bg-teal-50/70 dark:bg-teal-950/30 px-3.5 py-2.5 space-y-1"
+              >
+                {recordedTransfers.map((tr) => (
+                  <p
+                    key={tr.statementLineId}
+                    className="flex flex-wrap items-center gap-1.5 text-xs text-teal-900 dark:text-teal-200"
+                  >
+                    <ArrowLeftRight
+                      className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0"
+                      aria-hidden="true"
+                    />
+                    <span>
+                      Transferência interna registrada (
+                      {tr.tipoMovimento === 'entrada'
+                        ? `${tr.destinoNome || 'Outra conta'} → ${tr.origemNome}`
+                        : `${tr.origemNome} → ${tr.destinoNome || 'Outra conta'}`}
+                      ) · <strong className="font-mono tabular-nums">{formatBRL(tr.valor)}</strong>{' '}
+                      · sem impacto no balanço
+                    </span>
+                  </p>
+                ))}
+              </div>
+            )}
+
             {editableOnlyItems.length === 0 ? (
               <p className="text-sm text-slate-500 dark:text-slate-400">
-                Todos os itens do extrato foram vinculados aos seus lançamentos existentes.
+                {settledInvoices.length > 0 || recordedTransfers.length > 0
+                  ? 'Todas as linhas do extrato foram resolvidas ou vinculadas sem duplicar despesas.'
+                  : 'Todos os itens do extrato foram vinculados aos seus lançamentos existentes.'}
               </p>
             ) : (
               <div className="divide-y divide-slate-100 dark:divide-slate-800">
@@ -1509,6 +2005,21 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                   const isIgnored = item.decision === 'ignorar';
                   const isAnalysis = item.decision === 'em_analise';
                   const isRecognized = item.decision === 'reconheco';
+                  const canSettleInvoice = docType === 'conta' && !isRec;
+                  const canMarkTransfer = docType === 'conta' && Boolean(selectedAccount) && Boolean(onRecordAccountTransfer);
+                  const cardSuggestion = canSettleInvoice
+                    ? detectCardPaymentSuggestion(item.descricaoExtrato, creditCards)
+                    : { isSuggested: false, suggestedCardId: null };
+                  const transferSuggestion = canMarkTransfer
+                    ? detectInternalTransferSuggestion(
+                        item.descricaoExtrato,
+                        bankAccounts,
+                        selectedAccount?.id,
+                        userDisplayName
+                      )
+                    : { isSuggested: false, suggestedCounterpartAccountId: null };
+                  const crossAccountMatch =
+                    docType === 'conta' ? crossAccountCandidates[item.statementLineId] : undefined;
 
                   const updateItem = (patch: Partial<EditableStatementOnlyItem>) => {
                     const next = [...editableOnlyItems];
@@ -1559,12 +2070,107 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
                         </span>
                       </div>
 
-                      {/* 3 Compact Decision Action Buttons */}
+                      {/* 1-Click Cross-Account Correction Callout */}
+                      {crossAccountMatch && selectedAccount && (
+                        <div
+                          data-testid={`cross-account-callout-${item.statementLineId}`}
+                          className="rounded-xl border border-teal-200 dark:border-teal-800/80 bg-teal-50/70 dark:bg-teal-950/35 px-3.5 py-2.5 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5"
+                        >
+                          <div className="min-w-0 text-xs text-teal-950 dark:text-teal-100">
+                            <p className="font-semibold">
+                              Encontrado em {crossAccountMatch.previousAccount?.nome || 'outra conta'}:{' '}
+                              {crossAccountMatch.lancamento.estabelecimento}
+                            </p>
+                            <p className="text-[11px] text-teal-800/85 dark:text-teal-300/85 tabular-nums">
+                              {formatDateBR(crossAccountMatch.lancamento.dataCompra)} ·{' '}
+                              {formatBRL(crossAccountMatch.lancamento.valor)} · registrado em outra conta
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            data-testid={`cross-account-fix-${item.statementLineId}`}
+                            onClick={() => handleCrossAccountMove(item, crossAccountMatch)}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-3 py-2 text-xs font-semibold text-white hover:bg-teal-800 transition-colors min-h-[38px] whitespace-nowrap shrink-0"
+                          >
+                            <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Conciliar e mover para {selectedAccount.nome}</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Compact Decision Action Buttons */}
                       <div
                         role="group"
                         aria-label={`Ação para ${item.descricaoExtrato}`}
                         className="flex flex-wrap items-center gap-1.5"
                       >
+                        {canSettleInvoice && (
+                          <button
+                            type="button"
+                            data-testid={`action-quitar-${item.statementLineId}`}
+                            onClick={() =>
+                              setQuitarTarget({
+                                item,
+                                suggestedCardId:
+                                  cardSuggestion.suggestedCardId ||
+                                  defaultCard?.id ||
+                                  creditCards[0]?.id ||
+                                  '',
+                                suggestedCompetencia: suggestInvoiceCompetenciaFromDate(
+                                  item.dataCompra,
+                                  competencia
+                                ),
+                              })
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                              cardSuggestion.isSuggested
+                                ? 'border-teal-600/80 dark:border-teal-500/80 bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 hover:bg-teal-100/80 dark:hover:bg-teal-900/60 ring-1 ring-teal-500/20'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-teal-500/60 hover:text-teal-800 dark:hover:text-teal-300'
+                            }`}
+                          >
+                            <CreditCard className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Quitar fatura</span>
+                            {cardSuggestion.isSuggested && (
+                              <span
+                                data-testid={`quitar-suggested-${item.statementLineId}`}
+                                className="text-[10px] font-bold uppercase tracking-wide text-teal-700 dark:text-teal-300"
+                              >
+                                · Sugerido
+                              </span>
+                            )}
+                          </button>
+                        )}
+
+                        {canMarkTransfer && (
+                          <button
+                            type="button"
+                            data-testid={`transfer-between-accounts-btn-${item.statementLineId}`}
+                            onClick={() =>
+                              setTransferTarget({
+                                item,
+                                suggestedCounterpartId:
+                                  transferSuggestion.suggestedCounterpartAccountId || '',
+                              })
+                            }
+                            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-semibold transition-colors min-h-[36px] whitespace-nowrap ${
+                              transferSuggestion.isSuggested && !cardSuggestion.isSuggested
+                                ? 'border-teal-600/80 dark:border-teal-500/80 bg-teal-50 dark:bg-teal-950/60 text-teal-800 dark:text-teal-200 hover:bg-teal-100/80 dark:hover:bg-teal-900/60 ring-1 ring-teal-500/20'
+                                : 'border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:border-teal-500/60 hover:text-teal-800 dark:hover:text-teal-300'
+                            }`}
+                          >
+                            <ArrowLeftRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                            <span>Transferência entre contas</span>
+                            {transferSuggestion.isSuggested && !cardSuggestion.isSuggested && (
+                              <span
+                                data-testid={`transfer-suggested-${item.statementLineId}`}
+                                className="text-[10px] font-bold uppercase tracking-wide text-teal-700 dark:text-teal-300"
+                              >
+                                · Sugerido
+                              </span>
+                            )}
+                          </button>
+                        )}
+
                         <button
                           type="button"
                           aria-pressed={isRecognized}
@@ -1800,11 +2406,127 @@ export const ReconciliationView: React.FC<ReconciliationViewProps> = ({
               ) : (
                 <Check className="h-4 w-4" aria-hidden="true" />
               )}
-              <span>Aplicar conciliação</span>
+              <span>
+                {result.matched.length === 0 &&
+                editableOnlyItems.length === 0 &&
+                (settledInvoices.length > 0 || recordedTransfers.length > 0)
+                  ? 'Concluir conciliação'
+                  : 'Aplicar conciliação'}
+              </span>
             </button>
           </div>
         </div>
       )}
+
+      {/* Month Internal Account Transfers History (Zero Impact on Monthly Totals) */}
+      {monthTransfers.length > 0 && (
+        <section
+          data-testid="month-transfers-panel"
+          className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 space-y-3"
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <ArrowLeftRight
+                className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0"
+                aria-hidden="true"
+              />
+              <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Transferências entre contas em {formatCompetenciaLabel(competencia)} (
+                {monthTransfers.length})
+              </h2>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Sem impacto em Recebido ou Custos
+            </span>
+          </div>
+
+          <div className="divide-y divide-slate-100 dark:divide-slate-800">
+            {monthTransfers.map((tr) => {
+              const flowLabel =
+                tr.tipoMovimento === 'entrada'
+                  ? `${tr.destinoAccountNome || 'Outra conta própria'} → ${tr.origemAccountNome}`
+                  : `${tr.origemAccountNome} → ${tr.destinoAccountNome || 'Outra conta própria'}`;
+              return (
+                <div
+                  key={tr.id}
+                  data-testid={`month-transfer-row-${tr.id}`}
+                  className="py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs"
+                >
+                  <div className="min-w-0">
+                    <p className="font-semibold text-slate-900 dark:text-white truncate">
+                      {flowLabel}
+                    </p>
+                    <p className="font-mono text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                      {formatDateBR(tr.data)} · {tr.descricaoExtrato}
+                    </p>
+                  </div>
+                  <div className="flex items-center gap-2.5 shrink-0">
+                    <span className="font-mono text-xs font-semibold text-slate-700 dark:text-slate-200 tabular-nums">
+                      {formatBRL(tr.valor)}
+                    </span>
+                    {onUndoAccountTransfer && (
+                      <button
+                        type="button"
+                        disabled={undoingTransferId === tr.id}
+                        data-testid={`undo-transfer-btn-${tr.id}`}
+                        onClick={async () => {
+                          setUndoingTransferId(tr.id);
+                          try {
+                            await onUndoAccountTransfer(tr.id);
+                          } finally {
+                            setUndoingTransferId(null);
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 px-2.5 py-1 text-[11px] font-medium text-slate-600 dark:text-slate-300 hover:bg-rose-50 dark:hover:bg-rose-950/40 hover:text-rose-700 dark:hover:text-rose-300 hover:border-rose-200 dark:hover:border-rose-900 min-h-[30px]"
+                      >
+                        {undoingTransferId === tr.id ? (
+                          <Loader2 className="h-3 w-3 animate-spin" aria-hidden="true" />
+                        ) : (
+                          <RotateCcw className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span>Desfazer</span>
+                      </button>
+                    )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+      )}
+
+      {/* Quick Selector Modal / Bottom Sheet for "Quitar fatura" */}
+      <QuitarFaturaSheet
+        open={Boolean(quitarTarget)}
+        statementLine={quitarTarget?.item || null}
+        initialCardId={quitarTarget?.suggestedCardId || ''}
+        initialCompetencia={quitarTarget?.suggestedCompetencia || competencia}
+        creditCards={creditCards}
+        lancamentos={lancamentos}
+        invoicePayments={invoicePayments}
+        onClose={() => setQuitarTarget(null)}
+        onConfirm={handleConfirmQuitarFatura}
+        onNavigateSettings={onNavigateSettings}
+      />
+
+      {/* Internal Transfer Between Accounts Modal / Bottom Sheet */}
+      <AccountTransferModal
+        open={Boolean(transferTarget)}
+        statementLine={transferTarget?.item || null}
+        selectedAccount={selectedAccount}
+        bankAccounts={bankAccounts}
+        initialCounterpartId={transferTarget?.suggestedCounterpartId || ''}
+        onClose={() => setTransferTarget(null)}
+        onConfirm={handleConfirmAccountTransfer}
+        onNavigateSettings={onNavigateSettings}
+      />
+
+      {/* Invoice Payment Detail & Undo Modal */}
+      <InvoiceStatusDetailModal
+        summary={inspectedInvoiceSummary}
+        onClose={() => setInspectInvoiceTarget(null)}
+        onUndoInvoicePayment={onUndoInvoicePayment}
+      />
     </div>
   );
 };

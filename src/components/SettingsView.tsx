@@ -1,9 +1,11 @@
 import React, { useState } from 'react';
 import {
+  Check,
   CreditCard,
   Eye,
   EyeOff,
   KeyRound,
+  Landmark,
   LogOut,
   Moon,
   Pencil,
@@ -12,8 +14,17 @@ import {
   Sun,
   Trash2,
 } from 'lucide-react';
-import type { CreditCardConfig } from '../types/finance';
-import { normalizeCreditCards, validateCreditCard } from '../utils/finance';
+import {
+  BANK_ACCOUNT_COLORS,
+  type BankAccountConfig,
+  type CreditCardConfig,
+} from '../types/finance';
+import {
+  normalizeBankAccounts,
+  normalizeCreditCards,
+  validateBankAccount,
+  validateCreditCard,
+} from '../utils/finance';
 import { PWAInstallButton } from './PWAInstallButton';
 
 interface SettingsUserInfo {
@@ -28,8 +39,12 @@ interface SettingsViewProps {
   user: SettingsUserInfo;
   savedApiKey: string;
   apiKeyUpdatedAt: string;
+  bankAccounts: BankAccountConfig[];
+  onSaveBankAccounts: (accounts: BankAccountConfig[]) => Promise<void>;
   creditCards: CreditCardConfig[];
-  onSaveCreditCards: (cards: CreditCardConfig[]) => Promise<void>;
+  onSaveCreditCards: (cards: CreditCardConfig[]) => Promise<number | void>;
+  showCaixaMode: boolean;
+  onToggleShowCaixaMode: (enabled: boolean) => Promise<void>;
   theme: 'light' | 'dark';
   onToggleTheme: (theme: 'light' | 'dark') => void;
   onSaveApiKey: (key: string) => Promise<void>;
@@ -43,8 +58,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   user,
   savedApiKey,
   apiKeyUpdatedAt,
+  bankAccounts,
+  onSaveBankAccounts,
   creditCards,
   onSaveCreditCards,
+  showCaixaMode,
+  onToggleShowCaixaMode,
   theme,
   onToggleTheme,
   onSaveApiKey,
@@ -59,6 +78,16 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [keyError, setKeyError] = useState<string | null>(null);
   const [avatarBroken, setAvatarBroken] = useState(false);
 
+  // Bank Accounts CRUD state
+  const [accountFormOpen, setAccountFormOpen] = useState(false);
+  const [editingAccountId, setEditingAccountId] = useState<string | null>(null);
+  const [accountNome, setAccountNome] = useState('');
+  const [accountCor, setAccountCor] = useState<string>(BANK_ACCOUNT_COLORS[0].hex);
+  const [accountPadrao, setAccountPadrao] = useState(false);
+  const [savingAccounts, setSavingAccounts] = useState(false);
+  const [accountStatus, setAccountStatus] = useState<string | null>(null);
+  const [accountErrors, setAccountErrors] = useState<string[]>([]);
+
   // Credit Cards CRUD state
   const [cardFormOpen, setCardFormOpen] = useState(false);
   const [editingCardId, setEditingCardId] = useState<string | null>(null);
@@ -69,6 +98,140 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [savingCards, setSavingCards] = useState(false);
   const [cardStatus, setCardStatus] = useState<string | null>(null);
   const [cardErrors, setCardErrors] = useState<string[]>([]);
+  const [savingDisplayPrefs, setSavingDisplayPrefs] = useState(false);
+  const [displayPrefsError, setDisplayPrefsError] = useState<string | null>(null);
+
+  const resetAccountForm = () => {
+    setAccountFormOpen(false);
+    setEditingAccountId(null);
+    setAccountNome('');
+    setAccountCor(BANK_ACCOUNT_COLORS[bankAccounts.length % BANK_ACCOUNT_COLORS.length].hex);
+    setAccountPadrao(bankAccounts.length === 0);
+    setAccountErrors([]);
+  };
+
+  const openNewAccountForm = () => {
+    setEditingAccountId(null);
+    setAccountNome('');
+    setAccountCor(BANK_ACCOUNT_COLORS[bankAccounts.length % BANK_ACCOUNT_COLORS.length].hex);
+    setAccountPadrao(bankAccounts.length === 0);
+    setAccountErrors([]);
+    setAccountStatus(null);
+    setAccountFormOpen(true);
+  };
+
+  const openEditAccountForm = (acc: BankAccountConfig) => {
+    setEditingAccountId(acc.id);
+    setAccountNome(acc.nome);
+    setAccountCor(acc.cor || BANK_ACCOUNT_COLORS[0].hex);
+    setAccountPadrao(acc.padrao);
+    setAccountErrors([]);
+    setAccountStatus(null);
+    setAccountFormOpen(true);
+  };
+
+  const handleSaveAccount = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const errors = validateBankAccount(
+      { nome: accountNome, cor: accountCor },
+      bankAccounts,
+      editingAccountId || undefined
+    );
+    if (errors.length > 0) {
+      setAccountErrors(errors);
+      return;
+    }
+
+    setSavingAccounts(true);
+    setAccountErrors([]);
+    setAccountStatus(null);
+    try {
+      const targetId =
+        editingAccountId || `acc_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const updatedList = editingAccountId
+        ? bankAccounts.map((a) =>
+            a.id === editingAccountId
+              ? {
+                  ...a,
+                  nome: accountNome.trim(),
+                  cor: accountCor,
+                  padrao: accountPadrao,
+                }
+              : a
+          )
+        : [
+            ...bankAccounts,
+            {
+              id: targetId,
+              nome: accountNome.trim(),
+              cor: accountCor,
+              padrao: accountPadrao || bankAccounts.length === 0,
+            },
+          ];
+
+      const normalized = normalizeBankAccounts(
+        updatedList,
+        accountPadrao ? targetId : undefined
+      );
+      await onSaveBankAccounts(normalized);
+      resetAccountForm();
+      setAccountStatus(
+        user.isDemo
+          ? 'Contas bancárias atualizadas nesta sessão de demonstração.'
+          : `Contas salvas com segurança em users/${user.uid}/accounts no Firestore.`
+      );
+    } catch (err) {
+      setAccountErrors([err instanceof Error ? err.message : 'Erro ao salvar conta bancária.']);
+    } finally {
+      setSavingAccounts(false);
+    }
+  };
+
+  const handleSetDefaultAccount = async (accountId: string) => {
+    setSavingAccounts(true);
+    setAccountErrors([]);
+    setAccountStatus(null);
+    try {
+      const normalized = normalizeBankAccounts(bankAccounts, accountId);
+      await onSaveBankAccounts(normalized);
+      const selected = normalized.find((a) => a.id === accountId);
+      setAccountStatus(
+        selected
+          ? `"${selected.nome}" definida como conta principal.`
+          : 'Conta principal atualizada.'
+      );
+    } catch (err) {
+      setAccountErrors([
+        err instanceof Error ? err.message : 'Erro ao atualizar conta principal.',
+      ]);
+    } finally {
+      setSavingAccounts(false);
+    }
+  };
+
+  const handleDeleteAccount = async (acc: BankAccountConfig) => {
+    if (bankAccounts.length <= 1) {
+      setAccountErrors(['Mantenha pelo menos uma conta bancária cadastrada.']);
+      return;
+    }
+    setSavingAccounts(true);
+    setAccountErrors([]);
+    setAccountStatus(null);
+    try {
+      const remaining = normalizeBankAccounts(
+        bankAccounts.filter((a) => a.id !== acc.id)
+      );
+      await onSaveBankAccounts(remaining);
+      if (editingAccountId === acc.id) {
+        resetAccountForm();
+      }
+      setAccountStatus(`Conta "${acc.nome}" removida.`);
+    } catch (err) {
+      setAccountErrors([err instanceof Error ? err.message : 'Erro ao remover conta bancária.']);
+    } finally {
+      setSavingAccounts(false);
+    }
+  };
 
   const resetCardForm = () => {
     setCardFormOpen(false);
@@ -148,13 +311,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         updatedList,
         cardPadrao ? targetId : undefined
       );
-      await onSaveCreditCards(normalized);
+      const recalculatedCount = (await onSaveCreditCards(normalized)) || 0;
       resetCardForm();
-      setCardStatus(
-        user.isDemo
-          ? 'Cartões atualizados nesta sessão de demonstração.'
-          : `Cartões salvos com segurança em users/${user.uid}/config/cards no Firestore.`
-      );
+      const baseMsg = user.isDemo
+        ? 'Cartões atualizados nesta sessão de demonstração.'
+        : `Cartões salvos com segurança em users/${user.uid}/config/cards no Firestore.`;
+      const recalcSuffix =
+        recalculatedCount > 0
+          ? ` ${recalculatedCount} ${
+              recalculatedCount === 1
+                ? 'lançamento pendente recalculado.'
+                : 'lançamentos pendentes recalculados.'
+            }`
+          : '';
+      setCardStatus(`${baseMsg}${recalcSuffix}`);
     } catch (err) {
       setCardErrors([err instanceof Error ? err.message : 'Erro ao salvar cartão de crédito.']);
     } finally {
@@ -168,9 +338,20 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setCardStatus(null);
     try {
       const normalized = normalizeCreditCards(creditCards, cardId);
-      await onSaveCreditCards(normalized);
+      const recalculatedCount = (await onSaveCreditCards(normalized)) || 0;
       const selected = normalized.find((c) => c.id === cardId);
-      setCardStatus(selected ? `"${selected.nome}" definido como cartão padrão.` : 'Cartão padrão atualizado.');
+      const baseMsg = selected
+        ? `"${selected.nome}" definido como cartão padrão.`
+        : 'Cartão padrão atualizado.';
+      const recalcSuffix =
+        recalculatedCount > 0
+          ? ` ${recalculatedCount} ${
+              recalculatedCount === 1
+                ? 'lançamento pendente recalculado.'
+                : 'lançamentos pendentes recalculados.'
+            }`
+          : '';
+      setCardStatus(`${baseMsg}${recalcSuffix}`);
     } catch (err) {
       setCardErrors([err instanceof Error ? err.message : 'Erro ao atualizar cartão padrão.']);
     } finally {
@@ -193,6 +374,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setCardErrors([err instanceof Error ? err.message : 'Erro ao remover cartão.']);
     } finally {
       setSavingCards(false);
+    }
+  };
+
+  const handleToggleCaixaPreference = async () => {
+    if (savingDisplayPrefs) return;
+    setSavingDisplayPrefs(true);
+    setDisplayPrefsError(null);
+    try {
+      await onToggleShowCaixaMode(!showCaixaMode);
+    } catch (err) {
+      setDisplayPrefsError(
+        err instanceof Error ? err.message : 'Erro ao salvar preferência de exibição.'
+      );
+    } finally {
+      setSavingDisplayPrefs(false);
     }
   };
 
@@ -243,7 +439,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
 
 
   return (
-    <div className="space-y-6 max-w-3xl">
+    <div className="space-y-6 max-w-5xl">
       <div>
         <h1 className="font-display text-2xl font-bold tracking-tight text-slate-900 dark:text-white">
           Configurações
@@ -396,11 +592,244 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         </form>
       </section>
 
-      {/* Credit Cards Management (Firestore users/{uid}/config/cards) */}
-      <section
-        data-testid="settings-credit-cards"
-        className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4"
-      >
+      {/* Bank Accounts & Credit Cards side-by-side on desktop */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        {/* Bank Accounts Management (Firestore users/{uid}/accounts) */}
+        <section
+          data-testid="settings-bank-accounts"
+          className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+            <div className="flex items-start gap-3">
+              <Landmark className="h-5 w-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
+              <div>
+                <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+                  Contas Bancárias
+                </h2>
+                <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+                  Origem de receitas e gastos à vista (Pix, débito, boleto). Sem saldo acumulado. Salvo em{' '}
+                  <code className="font-mono text-[11px] text-slate-700 dark:text-slate-300">
+                    users/{user.uid}/accounts
+                  </code>
+                  .
+                </p>
+              </div>
+            </div>
+
+            {!accountFormOpen && (
+              <button
+                type="button"
+                onClick={openNewAccountForm}
+                data-testid="add-bank-account-btn"
+                className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-teal-700 px-3.5 py-2 text-xs font-semibold text-white hover:bg-teal-800 transition-colors min-h-[40px] whitespace-nowrap shrink-0 self-start"
+              >
+                <Plus className="h-4 w-4" aria-hidden="true" />
+                <span>Adicionar conta</span>
+              </button>
+            )}
+          </div>
+
+          {accountStatus && (
+            <div
+              role="status"
+              className="rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 px-3.5 py-2.5 text-xs text-emerald-800 dark:text-emerald-200"
+            >
+              {accountStatus}
+            </div>
+          )}
+
+          {accountErrors.length > 0 && (
+            <div
+              role="alert"
+              className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2.5 text-xs text-rose-800 dark:text-rose-200 space-y-1"
+            >
+              {accountErrors.map((err) => (
+                <p key={err}>{err}</p>
+              ))}
+            </div>
+          )}
+
+          {bankAccounts.length === 0 && !accountFormOpen ? (
+            <div className="rounded-xl border border-dashed border-slate-200 dark:border-slate-700 px-4 py-6 text-center">
+              <p className="text-sm font-medium text-slate-700 dark:text-slate-200">
+                Nenhuma conta cadastrada
+              </p>
+              <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                Cadastre bancos como Itaú, C6 Bank ou Nubank para separar Pix, débito e extratos por conta.
+              </p>
+            </div>
+          ) : (
+            bankAccounts.length > 0 && (
+              <div className="divide-y divide-slate-100 dark:divide-slate-800 rounded-xl border border-slate-200/80 dark:border-slate-800 overflow-hidden">
+                {bankAccounts.map((acc) => (
+                  <div
+                    key={acc.id}
+                    data-testid={`bank-account-row-${acc.id}`}
+                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 px-4 py-3.5 bg-slate-50/50 dark:bg-slate-950/40"
+                  >
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-2.5 flex-wrap">
+                        <span
+                          aria-hidden="true"
+                          className="h-3 w-3 rounded-xs shrink-0"
+                          style={{ backgroundColor: acc.cor }}
+                        />
+                        <p className="text-sm font-semibold text-slate-900 dark:text-white truncate">
+                          {acc.nome}
+                        </p>
+                        {acc.padrao && (
+                          <span className="inline-flex items-center gap-1 text-[11px] font-semibold text-teal-700 dark:text-teal-400 whitespace-nowrap">
+                            <Star className="h-3 w-3 fill-current" aria-hidden="true" />
+                            <span>Principal</span>
+                          </span>
+                        )}
+                      </div>
+                      <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400">
+                        {acc.padrao
+                          ? 'Pré-selecionada em Pix, débito, boletos e recebimentos'
+                          : 'Disponível para seleção e conciliação de extrato'}
+                      </p>
+                    </div>
+
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      {!acc.padrao && (
+                        <button
+                          type="button"
+                          disabled={savingAccounts}
+                          onClick={() => handleSetDefaultAccount(acc.id)}
+                          className="inline-flex items-center gap-1 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-2.5 py-1.5 text-xs font-medium text-slate-700 dark:text-slate-200 hover:border-teal-600 hover:text-teal-700 dark:hover:text-teal-300 disabled:opacity-50 transition-colors min-h-[36px] whitespace-nowrap"
+                        >
+                          <Star className="h-3.5 w-3.5" aria-hidden="true" />
+                          <span>Principal</span>
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={savingAccounts}
+                        onClick={() => openEditAccountForm(acc)}
+                        aria-label={`Editar conta ${acc.nome}`}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 disabled:opacity-50 transition-colors"
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={savingAccounts || bankAccounts.length <= 1}
+                        onClick={() => handleDeleteAccount(acc)}
+                        title={
+                          bankAccounts.length <= 1
+                            ? 'Mantenha ao menos uma conta cadastrada'
+                            : `Remover conta ${acc.nome}`
+                        }
+                        aria-label={`Remover conta ${acc.nome}`}
+                        className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-rose-200 dark:border-rose-900/60 bg-white dark:bg-slate-900 text-rose-700 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/30 disabled:opacity-40 transition-colors"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )
+          )}
+
+          {accountFormOpen && (
+            <form
+              onSubmit={handleSaveAccount}
+              data-testid="bank-account-form"
+              className="rounded-xl border border-teal-200/80 dark:border-teal-900/70 bg-teal-50/40 dark:bg-teal-950/20 p-4 space-y-3.5"
+            >
+              <p className="text-xs font-semibold text-slate-800 dark:text-slate-100">
+                {editingAccountId ? 'Editar conta bancária' : 'Nova conta bancária'}
+              </p>
+
+              <div>
+                <label
+                  htmlFor="account-nome-input"
+                  className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1"
+                >
+                  Nome do banco / conta
+                </label>
+                <input
+                  id="account-nome-input"
+                  type="text"
+                  value={accountNome}
+                  onChange={(e) => setAccountNome(e.target.value)}
+                  placeholder="Ex.: Itaú, C6 Bank, Nubank"
+                  className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+                />
+              </div>
+
+              <div>
+                <span className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1.5">
+                  Cor de identificação
+                </span>
+                <div className="flex flex-wrap items-center gap-2">
+                  {BANK_ACCOUNT_COLORS.map((colorOpt) => {
+                    const selected = accountCor === colorOpt.hex;
+                    return (
+                      <button
+                        key={colorOpt.hex}
+                        type="button"
+                        onClick={() => setAccountCor(colorOpt.hex)}
+                        aria-label={`Cor ${colorOpt.label}`}
+                        aria-pressed={selected}
+                        title={colorOpt.label}
+                        className={`inline-flex h-9 w-9 items-center justify-center rounded-lg border transition-transform ${
+                          selected
+                            ? 'border-slate-900 dark:border-white scale-105 ring-2 ring-teal-600/40'
+                            : 'border-slate-200 dark:border-slate-700 hover:scale-105'
+                        }`}
+                        style={{ backgroundColor: colorOpt.hex }}
+                      >
+                        {selected && <Check className="h-4 w-4 text-white" aria-hidden="true" />}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              <label className="inline-flex items-center gap-2 text-xs font-medium text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={accountPadrao}
+                  onChange={(e) => setAccountPadrao(e.target.checked)}
+                  className="h-4 w-4 rounded border-slate-300 text-teal-700 focus:ring-teal-600"
+                />
+                <span>Definir como conta principal (padrão)</span>
+              </label>
+
+              <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+                <button
+                  type="button"
+                  disabled={savingAccounts}
+                  onClick={resetAccountForm}
+                  className="rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 px-4 py-2 text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors min-h-[40px]"
+                >
+                  Cancelar
+                </button>
+                <button
+                  type="submit"
+                  disabled={savingAccounts}
+                  data-testid="save-bank-account-btn"
+                  className="rounded-xl bg-teal-700 px-4 py-2 text-xs font-semibold text-white hover:bg-teal-800 disabled:opacity-60 transition-colors min-h-[40px]"
+                >
+                  {savingAccounts
+                    ? 'Salvando...'
+                    : editingAccountId
+                    ? 'Salvar alterações'
+                    : 'Salvar conta'}
+                </button>
+              </div>
+            </form>
+          )}
+        </section>
+
+        {/* Credit Cards Management (Firestore users/{uid}/config/cards) */}
+        <section
+          data-testid="settings-credit-cards"
+          className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-4"
+        >
         <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
           <div className="flex items-start gap-3">
             <CreditCard className="h-5 w-5 text-teal-700 dark:text-teal-400 shrink-0 mt-0.5" aria-hidden="true" />
@@ -636,6 +1065,63 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             </div>
           </form>
         )}
+        </section>
+      </div>
+
+      {/* Display Preferences (Firestore users/{uid}/config/preferences) */}
+      <section
+        data-testid="settings-display-preferences"
+        className="rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-5 sm:p-6 space-y-3"
+      >
+        <div>
+          <h2 className="font-display text-base font-bold text-slate-900 dark:text-white">
+            Preferências de exibição
+          </h2>
+        </div>
+
+        {displayPrefsError && (
+          <div
+            role="alert"
+            className="rounded-xl border border-rose-200 dark:border-rose-900 bg-rose-50 dark:bg-rose-950/40 px-3.5 py-2 text-xs text-rose-800 dark:text-rose-200"
+          >
+            {displayPrefsError}
+          </div>
+        )}
+
+        <div className="flex items-start justify-between gap-4">
+          <div className="min-w-0 space-y-1">
+            <label
+              htmlFor="toggle-show-caixa-mode"
+              className="block text-sm font-semibold text-slate-800 dark:text-slate-100 cursor-pointer"
+            >
+              Exibir visão de Caixa (vencimento das faturas)
+            </label>
+            <p className="text-xs text-slate-500 dark:text-slate-400 leading-relaxed">
+              Mostra o seletor Consumo / Caixa no Dashboard e em Lançamentos para enxergar as faturas de cartão no mês em que o boleto vence.
+            </p>
+          </div>
+
+          <button
+            id="toggle-show-caixa-mode"
+            type="button"
+            role="switch"
+            aria-checked={showCaixaMode}
+            disabled={savingDisplayPrefs}
+            data-testid="toggle-show-caixa-mode"
+            onClick={handleToggleCaixaPreference}
+            className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus:outline-none focus:ring-2 focus:ring-teal-600 focus:ring-offset-2 dark:focus:ring-offset-slate-900 disabled:opacity-60 mt-0.5 ${
+              showCaixaMode ? 'bg-teal-700' : 'bg-slate-300 dark:bg-slate-700'
+            }`}
+          >
+            <span className="sr-only">Exibir visão de Caixa (vencimento das faturas)</span>
+            <span
+              aria-hidden="true"
+              className={`pointer-events-none inline-block h-5 w-5 transform rounded-full bg-white shadow-sm transition-transform ${
+                showCaixaMode ? 'translate-x-5' : 'translate-x-0'
+              }`}
+            />
+          </button>
+        </div>
       </section>
 
       {/* Appearance & PWA Install */}

@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   onAuthStateChanged,
   signInWithPopup,
@@ -18,24 +18,54 @@ import {
   Sun,
 } from 'lucide-react';
 import type {
+  AccountTransferRecord,
+  BankAccountConfig,
   CreditCardConfig,
+  InvoicePaymentRecord,
   Lancamento,
   ReconciliationUpdateItem,
   ViewMode,
 } from './types/finance';
-import { getCurrentCompetencia, normalizeCreditCards, roundCents } from './utils/finance';
-import { buildDemoSeedCreditCards, buildDemoSeedLancamentos } from './utils/seedData';
+import {
+  formatCompetenciaShort,
+  getCurrentCompetencia,
+  getInvoicePaymentDocId,
+  mergeInvoicePaymentRecord,
+  normalizeBankAccounts,
+  normalizeCreditCards,
+  recalculatePendingCreditLancamentosForCards,
+  removeInvoicePaymentEntry,
+  roundCents,
+} from './utils/finance';
+import {
+  buildDemoSeedBankAccounts,
+  buildDemoSeedCreditCards,
+  buildDemoSeedLancamentos,
+} from './utils/seedData';
 import {
   addLancamentosBatch,
   applyReconciliationBatch,
   auth,
   clearUserApiConfig,
+  deleteAccountTransferDoc,
+  deleteInvoicePaymentDoc,
   deleteLancamentoDoc,
+  ensureInitialBankAccount,
   getUserApiConfig,
   getUserCardsConfig,
+  getUserDisplayPreferences,
   googleProvider,
+  recalculatePendingCreditCompetenciasBatch,
+  recordAccountTransferDoc,
+  recordInvoicePaymentDoc,
+  removeInvoicePaymentEntryDoc,
   saveUserApiConfig,
+  saveUserBankAccountsBatch,
   saveUserCardsConfig,
+  saveUserDisplayPreferences,
+  subscribeUserAccountTransfers,
+  subscribeUserBankAccounts,
+  subscribeUserInvoicePayments,
   subscribeUserLancamentos,
   updateLancamentoDoc,
 } from './lib/firebase';
@@ -52,8 +82,72 @@ type ActiveTab = 'dashboard' | 'chat' | 'lancamentos' | 'conciliacao' | 'configu
 const DEMO_STORAGE_KEY = 'finfluxo_demo_lancamentos_v3';
 const DEMO_KEY_STORAGE = 'finfluxo_demo_gemini_key_v1';
 const DEMO_CARDS_STORAGE = 'finfluxo_demo_cards_v1';
+const DEMO_ACCOUNTS_STORAGE = 'finfluxo_demo_accounts_v1';
+const DEMO_INVOICE_PAYMENTS_STORAGE = 'finfluxo_demo_invoice_payments_v1';
+const DEMO_TRANSFERS_STORAGE = 'finfluxo_demo_account_transfers_v1';
+const DEMO_PREFS_STORAGE = 'finfluxo_demo_prefs_v1';
 const THEME_STORAGE_KEY = 'finfluxo_theme_v1';
 const VIEW_MODE_STORAGE_KEY = 'finfluxo_view_mode_v1';
+
+function loadDemoShowCaixaMode(): boolean {
+  try {
+    const raw = localStorage.getItem(DEMO_PREFS_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { showCaixaMode?: boolean };
+      return Boolean(parsed?.showCaixaMode);
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return false;
+}
+
+function loadDemoInvoicePayments(): InvoicePaymentRecord[] {
+  try {
+    const raw = localStorage.getItem(DEMO_INVOICE_PAYMENTS_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as InvoicePaymentRecord[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function loadDemoAccountTransfers(): AccountTransferRecord[] {
+  try {
+    const raw = localStorage.getItem(DEMO_TRANSFERS_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) return parsed as AccountTransferRecord[];
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return [];
+}
+
+function loadDemoBankAccounts(): BankAccountConfig[] {
+  try {
+    const raw = localStorage.getItem(DEMO_ACCOUNTS_STORAGE);
+    if (raw) {
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return normalizeBankAccounts(parsed as BankAccountConfig[]);
+      }
+    }
+  } catch {
+    // fallback to seed
+  }
+  const seed = buildDemoSeedBankAccounts();
+  try {
+    localStorage.setItem(DEMO_ACCOUNTS_STORAGE, JSON.stringify(seed));
+  } catch {
+    // ignore storage quota
+  }
+  return seed;
+}
 
 function loadDemoCreditCards(): CreditCardConfig[] {
   try {
@@ -125,11 +219,22 @@ export default function App() {
   const [savedApiKey, setSavedApiKey] = useState('');
   const [apiKeyUpdatedAt, setApiKeyUpdatedAt] = useState('');
   const [creditCards, setCreditCards] = useState<CreditCardConfig[]>([]);
+  const [bankAccounts, setBankAccounts] = useState<BankAccountConfig[]>([]);
+  const [invoicePayments, setInvoicePayments] = useState<InvoicePaymentRecord[]>([]);
+  const [accountTransfers, setAccountTransfers] = useState<AccountTransferRecord[]>([]);
+  const [showCaixaMode, setShowCaixaMode] = useState<boolean>(false);
   const [toast, setToast] = useState<string | null>(null);
+  const seededAccountUidsRef = useRef<Set<string>>(new Set());
   const [lastSavedNotice, setLastSavedNotice] = useState<{
     estabelecimento: string;
     competencia: string;
     dataCompra: string;
+    tipo?: Lancamento['tipo'];
+    formaPagamento?: Lancamento['formaPagamento'];
+    cartaoId?: string;
+    cartaoNome?: string;
+    accountId?: string;
+    accountNome?: string;
     count: number;
   } | null>(null);
 
@@ -143,6 +248,8 @@ export default function App() {
     }
     return 'consumo';
   });
+
+  const effectiveViewMode: ViewMode = showCaixaMode ? viewMode : 'consumo';
 
   useEffect(() => {
     try {
@@ -207,6 +314,10 @@ export default function App() {
     if (isDemoMode && !firebaseUser) {
       setLancamentos(loadDemoLancamentos());
       setCreditCards(loadDemoCreditCards());
+      setBankAccounts(loadDemoBankAccounts());
+      setInvoicePayments(loadDemoInvoicePayments());
+      setAccountTransfers(loadDemoAccountTransfers());
+      setShowCaixaMode(loadDemoShowCaixaMode());
       setDataLoading(false);
       setDataError(null);
       try {
@@ -221,6 +332,10 @@ export default function App() {
     if (!firebaseUser) {
       setLancamentos([]);
       setCreditCards([]);
+      setBankAccounts([]);
+      setInvoicePayments([]);
+      setAccountTransfers([]);
+      setShowCaixaMode(false);
       setSavedApiKey('');
       return;
     }
@@ -251,7 +366,15 @@ export default function App() {
         setCreditCards([]);
       });
 
-    const unsub = subscribeUserLancamentos(
+    getUserDisplayPreferences(firebaseUser.uid)
+      .then((prefs) => {
+        setShowCaixaMode(Boolean(prefs?.showCaixaMode));
+      })
+      .catch(() => {
+        setShowCaixaMode(false);
+      });
+
+    const unsubLancamentos = subscribeUserLancamentos(
       firebaseUser.uid,
       (items) => {
         setLancamentos(items);
@@ -268,7 +391,51 @@ export default function App() {
       }
     );
 
-    return () => unsub();
+    const unsubInvoicePayments = subscribeUserInvoicePayments(
+      firebaseUser.uid,
+      (payments) => {
+        setInvoicePayments(payments);
+      },
+      () => {
+        // Non-blocking fallback if user's Firestore rules haven't added invoicePayments yet
+      }
+    );
+
+    const unsubBankAccounts = subscribeUserBankAccounts(
+      firebaseUser.uid,
+      (accounts) => {
+        if (accounts.length === 0 && !seededAccountUidsRef.current.has(firebaseUser.uid)) {
+          seededAccountUidsRef.current.add(firebaseUser.uid);
+          ensureInitialBankAccount(firebaseUser.uid)
+            .then((seeded) => setBankAccounts([seeded]))
+            .catch(() => {
+              // Non-blocking fallback if user's Firestore rules haven't added accounts yet
+            });
+          return;
+        }
+        setBankAccounts(normalizeBankAccounts(accounts));
+      },
+      () => {
+        // Non-blocking fallback if user's Firestore rules haven't added accounts yet
+      }
+    );
+
+    const unsubAccountTransfers = subscribeUserAccountTransfers(
+      firebaseUser.uid,
+      (transfers) => {
+        setAccountTransfers(transfers);
+      },
+      () => {
+        // Non-blocking fallback if user's Firestore rules haven't added accountTransfers yet
+      }
+    );
+
+    return () => {
+      unsubLancamentos();
+      unsubInvoicePayments();
+      unsubBankAccounts();
+      unsubAccountTransfers();
+    };
   }, [authReady, firebaseUser, isDemoMode]);
 
   // Persist Demo edits to localStorage
@@ -276,6 +443,33 @@ export default function App() {
     setLancamentos(next);
     try {
       localStorage.setItem(DEMO_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const persistDemoInvoicePayments = (next: InvoicePaymentRecord[]) => {
+    setInvoicePayments(next);
+    try {
+      localStorage.setItem(DEMO_INVOICE_PAYMENTS_STORAGE, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const persistDemoBankAccounts = (next: BankAccountConfig[]) => {
+    setBankAccounts(next);
+    try {
+      localStorage.setItem(DEMO_ACCOUNTS_STORAGE, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
+
+  const persistDemoAccountTransfers = (next: AccountTransferRecord[]) => {
+    setAccountTransfers(next);
+    try {
+      localStorage.setItem(DEMO_TRANSFERS_STORAGE, JSON.stringify(next));
     } catch {
       // ignore
     }
@@ -349,6 +543,12 @@ export default function App() {
       estabelecimento: first.estabelecimento,
       competencia: first.competencia,
       dataCompra: first.dataCompra,
+      tipo: first.tipo,
+      formaPagamento: first.formaPagamento,
+      cartaoId: first.cartaoId,
+      cartaoNome: first.cartaoNome,
+      accountId: first.accountId,
+      accountNome: first.accountNome,
       count: entries.length,
     });
 
@@ -397,6 +597,8 @@ export default function App() {
             ...(typeof upd.valorAjustado === 'number' && Number.isFinite(upd.valorAjustado)
               ? { valor: roundCents(upd.valorAjustado) }
               : {}),
+            ...(upd.accountId ? { accountId: upd.accountId } : {}),
+            ...(upd.accountNome ? { accountNome: upd.accountNome } : {}),
           };
         });
         const created: Lancamento[] = newEntries.map((e, i) => ({
@@ -467,19 +669,156 @@ export default function App() {
     showToast('Chave Gemini API removida.');
   };
 
-  const handleSaveCreditCards = async (nextCards: CreditCardConfig[]) => {
+  const handleToggleShowCaixaMode = async (enabled: boolean) => {
+    if (firebaseUser) {
+      await saveUserDisplayPreferences(firebaseUser.uid, enabled);
+    } else {
+      try {
+        localStorage.setItem(
+          DEMO_PREFS_STORAGE,
+          JSON.stringify({ showCaixaMode: enabled, updatedAt: new Date().toISOString() })
+        );
+      } catch {
+        // ignore storage quota
+      }
+    }
+    setShowCaixaMode(enabled);
+    if (!enabled) {
+      setViewMode('consumo');
+    }
+    showToast(
+      enabled
+        ? 'Visão de Caixa habilitada no Dashboard e em Lançamentos.'
+        : 'Visão de Caixa ocultada.'
+    );
+  };
+
+  const handleSaveCreditCards = async (nextCards: CreditCardConfig[]): Promise<number> => {
     const normalized = normalizeCreditCards(nextCards);
+    const pendingUpdates = recalculatePendingCreditLancamentosForCards(
+      lancamentos,
+      creditCards,
+      normalized
+    );
+
     if (firebaseUser) {
       await saveUserCardsConfig(firebaseUser.uid, normalized);
+      if (pendingUpdates.length > 0) {
+        await recalculatePendingCreditCompetenciasBatch(firebaseUser.uid, pendingUpdates);
+      }
     } else {
       try {
         localStorage.setItem(DEMO_CARDS_STORAGE, JSON.stringify(normalized));
       } catch {
         // ignore storage quota
       }
+      if (pendingUpdates.length > 0) {
+        const updateMap = new Map(pendingUpdates.map((u) => [u.id, u]));
+        persistDemoList(
+          lancamentos.map((l) => {
+            const upd = updateMap.get(l.id);
+            if (!upd) return l;
+            return {
+              ...l,
+              competencia: upd.competencia,
+              ...(upd.cartaoNome ? { cartaoNome: upd.cartaoNome } : {}),
+            };
+          })
+        );
+      }
     }
     setCreditCards(normalized);
-    showToast('Cartões de crédito salvos.');
+    showToast(
+      pendingUpdates.length > 0
+        ? `Cartões salvos · ${pendingUpdates.length} ${
+            pendingUpdates.length === 1
+              ? 'lançamento pendente recalculado'
+              : 'lançamentos pendentes recalculados'
+          }.`
+        : 'Cartões de crédito salvos.'
+    );
+    return pendingUpdates.length;
+  };
+
+  const handleRecordInvoicePayment = async (params: {
+    card: Pick<CreditCardConfig, 'id' | 'nome'>;
+    competencia: string;
+    valor: number;
+    dataPagamento: string;
+    descricaoExtrato: string;
+  }) => {
+    if (firebaseUser) {
+      await recordInvoicePaymentDoc(firebaseUser.uid, params);
+    } else {
+      const docId = getInvoicePaymentDocId(params.card.id, params.competencia);
+      const existing = invoicePayments.find((p) => p.id === docId);
+      const merged = mergeInvoicePaymentRecord(existing, params);
+      const next = existing
+        ? invoicePayments.map((p) => (p.id === docId ? merged : p))
+        : [...invoicePayments, merged];
+      persistDemoInvoicePayments(next);
+    }
+    showToast(
+      `Fatura ${params.card.nome} (${formatCompetenciaShort(params.competencia)}) quitada sem duplicar despesas.`,
+      4400
+    );
+  };
+
+  const handleSaveBankAccounts = async (nextAccounts: BankAccountConfig[]) => {
+    const normalized = normalizeBankAccounts(nextAccounts);
+    if (firebaseUser) {
+      await saveUserBankAccountsBatch(firebaseUser.uid, bankAccounts, normalized);
+      setBankAccounts(normalized);
+    } else {
+      persistDemoBankAccounts(normalized);
+    }
+    showToast('Contas bancárias salvas.');
+  };
+
+  const handleRecordAccountTransfer = async (transfer: Omit<AccountTransferRecord, 'id'>) => {
+    if (firebaseUser) {
+      await recordAccountTransferDoc(firebaseUser.uid, transfer);
+    } else {
+      const created: AccountTransferRecord = {
+        ...transfer,
+        id: `tr_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      };
+      persistDemoAccountTransfers([created, ...accountTransfers]);
+    }
+    showToast('Transferência entre contas registrada (sem impacto nos gastos do mês).', 4400);
+  };
+
+  const handleUndoAccountTransfer = async (transferId: string) => {
+    if (firebaseUser) {
+      await deleteAccountTransferDoc(firebaseUser.uid, transferId);
+    } else {
+      persistDemoAccountTransfers(accountTransfers.filter((t) => t.id !== transferId));
+    }
+    showToast('Transferência entre contas removida.');
+  };
+
+  const handleUndoInvoicePayment = async (paymentId: string, entryId?: string) => {
+    if (firebaseUser) {
+      if (entryId) {
+        await removeInvoicePaymentEntryDoc(firebaseUser.uid, paymentId, entryId);
+      } else {
+        await deleteInvoicePaymentDoc(firebaseUser.uid, paymentId);
+      }
+    } else {
+      if (entryId) {
+        const target = invoicePayments.find((p) => p.id === paymentId);
+        if (target) {
+          const updated = removeInvoicePaymentEntry(target, entryId);
+          const next = updated
+            ? invoicePayments.map((p) => (p.id === paymentId ? updated : p))
+            : invoicePayments.filter((p) => p.id !== paymentId);
+          persistDemoInvoicePayments(next);
+        }
+      } else {
+        persistDemoInvoicePayments(invoicePayments.filter((p) => p.id !== paymentId));
+      }
+    }
+    showToast(entryId ? 'Pagamento parcial removido da fatura.' : 'Quitação da fatura desfeita.');
   };
 
   if (!authReady) {
@@ -669,10 +1008,15 @@ export default function App() {
                 <DashboardView
                   lancamentos={lancamentos}
                   competencia={competencia}
-                  viewMode={viewMode}
+                  viewMode={effectiveViewMode}
+                  showCaixaMode={showCaixaMode}
+                  creditCards={creditCards}
+                  bankAccounts={bankAccounts}
+                  invoicePayments={invoicePayments}
                   theme={theme}
                   onChangeViewMode={setViewMode}
                   onChangeCompetencia={setCompetencia}
+                  onUndoInvoicePayment={handleUndoInvoicePayment}
                   onNavigateQuickAdd={() => setActiveTab('chat')}
                   onNavigateReconcile={() => setActiveTab('conciliacao')}
                 />
@@ -682,6 +1026,7 @@ export default function App() {
                   competencia={competencia}
                   userApiKey={savedApiKey}
                   creditCards={creditCards}
+                  bankAccounts={bankAccounts}
                   onSaveEntries={handleSaveEntries}
                   onNavigateList={(targetComp?: string) => {
                     if (targetComp && /^\d{4}-\d{2}$/.test(targetComp)) {
@@ -696,9 +1041,12 @@ export default function App() {
                 <LancamentosListView
                   lancamentos={lancamentos}
                   competencia={competencia}
-                  viewMode={viewMode}
+                  viewMode={effectiveViewMode}
+                  showCaixaMode={showCaixaMode}
                   onChangeViewMode={setViewMode}
                   creditCards={creditCards}
+                  bankAccounts={bankAccounts}
+                  invoicePayments={invoicePayments}
                   lastSavedNotice={lastSavedNotice}
                   onDismissLastSavedNotice={() => setLastSavedNotice(null)}
                   onChangeCompetencia={setCompetencia}
@@ -713,8 +1061,16 @@ export default function App() {
                   competencia={competencia}
                   userApiKey={savedApiKey}
                   creditCards={creditCards}
+                  bankAccounts={bankAccounts}
+                  invoicePayments={invoicePayments}
+                  accountTransfers={accountTransfers}
+                  userDisplayName={activeUserInfo.displayName}
                   onChangeCompetencia={setCompetencia}
                   onApplyReconciliation={handleApplyReconciliation}
+                  onRecordInvoicePayment={handleRecordInvoicePayment}
+                  onUndoInvoicePayment={handleUndoInvoicePayment}
+                  onRecordAccountTransfer={handleRecordAccountTransfer}
+                  onUndoAccountTransfer={handleUndoAccountTransfer}
                   onUpdateLancamento={handleUpdateLancamento}
                   onNavigateSettings={() => setActiveTab('configuracoes')}
                 />
@@ -724,8 +1080,12 @@ export default function App() {
                   user={activeUserInfo}
                   savedApiKey={savedApiKey}
                   apiKeyUpdatedAt={apiKeyUpdatedAt}
+                  bankAccounts={bankAccounts}
+                  onSaveBankAccounts={handleSaveBankAccounts}
                   creditCards={creditCards}
                   onSaveCreditCards={handleSaveCreditCards}
+                  showCaixaMode={showCaixaMode}
+                  onToggleShowCaixaMode={handleToggleShowCaixaMode}
                   theme={theme}
                   onToggleTheme={setTheme}
                   onSaveApiKey={handleSaveApiKey}

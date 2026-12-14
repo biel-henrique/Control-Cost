@@ -119,7 +119,9 @@ async function createApp() {
     '- Se o usuário mencionar parcelamento (ex.: "em 3x", "3 parcelas", "parcela 2/6", "em três vezes"), preencha totalParcelas e parcelaAtual (padrão 1).',
     '- Para compras/recebimentos parcelados como "300 tênis na Centauro em 3x", defina valor = 300 e valorEhTotal = true. Se disser "3x de 100", defina valor = 100 e valorEhTotal = false.',
     '- Identifique serviços de streaming (Netflix, Amazon Prime, Spotify, Disney+, Max, Globoplay, YouTube Premium) na categoria "Streaming" com subcategoria adequada ("Vídeo", "Música", "Jogos", "Nuvem & Apps") e recorrente = true.',
-    '- Se o usuário mencionar o nome de um cartão de crédito cadastrado (ou um banco/cartão como Nubank, Itaú, Inter, Santander, C6, XP, Bradesco, BTG), preencha cartaoNome com o nome do cartão mencionado e defina formaPagamento = "Crédito" (exceto se o usuário disse explicitamente débito/pix). Caso nenhum cartão seja mencionado, retorne cartaoNome = "".',
+    '- Se o usuário mencionar o nome de um cartão de crédito cadastrado (ou um banco/cartão como Nubank, Itaú, Inter, Santander, C6, XP, Bradesco, BTG) para compra no crédito/parcelada, preencha cartaoNome com o nome do cartão mencionado, defina formaPagamento = "Crédito" e retorne accountNome = "".',
+    '- Se for uma RECEITA ou uma DESPESA à vista (Pix, Débito, Dinheiro, Boleto ou Transferência) e o usuário mencionar um banco ou conta cadastrada (ex.: "pix do C6", "débito Itaú", "recebi no Nubank", "boleto pelo Inter"), preencha accountNome com o nome da conta mencionada e retorne cartaoNome = "". Caso nenhuma conta seja mencionada, retorne accountNome = "".',
+    '- Atenção para bancos que existem tanto como cartão quanto como conta: se houver indicação explícita de Pix, Débito, Dinheiro, Boleto, Transferência, Conta ou Recebimento (ex.: "pix do C6"), trate como conta bancária (accountNome) e NÃO como crédito.',
     '- Sempre retorne conciliado = "pendente".',
   ];
 
@@ -140,7 +142,11 @@ async function createApp() {
     },
     cartaoNome: {
       type: Type.STRING,
-      description: 'Nome do cartão de crédito mencionado pelo usuário (ou string vazia se não mencionado)',
+      description: 'Nome do cartão de crédito mencionado pelo usuário (ou string vazia se não mencionado ou se for pagamento à vista/receita)',
+    },
+    accountNome: {
+      type: Type.STRING,
+      description: 'Nome da conta bancária mencionada pelo usuário para receitas ou gastos à vista (ou string vazia se não mencionado ou se for Crédito)',
     },
     parcelaAtual: { type: Type.INTEGER, description: 'Número da parcela inicial (padrão 1)' },
     totalParcelas: { type: Type.INTEGER, description: 'Total de parcelas (padrão 1)' },
@@ -167,6 +173,7 @@ async function createApp() {
     'subcategoria',
     'formaPagamento',
     'cartaoNome',
+    'accountNome',
     'parcelaAtual',
     'totalParcelas',
     'valor',
@@ -177,11 +184,12 @@ async function createApp() {
 
   app.post('/api/ai/parse-expense', async (req, res) => {
     try {
-      const { text, referenceDate, defaultCompetencia, cardNames } = req.body as {
+      const { text, referenceDate, defaultCompetencia, cardNames, accountNames } = req.body as {
         text?: string;
         referenceDate?: string;
         defaultCompetencia?: string;
         cardNames?: string[];
+        accountNames?: string[];
       };
 
       if (!text || !text.trim()) {
@@ -201,14 +209,21 @@ async function createApp() {
       const cleanCards = Array.isArray(cardNames)
         ? cardNames.map((n) => String(n || '').trim()).filter(Boolean)
         : [];
+      const cleanAccounts = Array.isArray(accountNames)
+        ? accountNames.map((n) => String(n || '').trim()).filter(Boolean)
+        : [];
       const cardsContext =
         cleanCards.length > 0
           ? `\nCartões de crédito cadastrados do usuário: ${cleanCards.join(', ')}.`
           : '';
+      const accountsContext =
+        cleanAccounts.length > 0
+          ? `\nContas bancárias cadastradas do usuário: ${cleanAccounts.join(', ')}.`
+          : '';
 
       const response = await ai.models.generateContent({
         model: MODEL_NAME,
-        contents: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.${cardsContext}\nMensagem do usuário: "${text.trim()}"`,
+        contents: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.${cardsContext}${accountsContext}\nMensagem do usuário: "${text.trim()}"`,
         config: {
           thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
           systemInstruction: SHARED_EXTRACTION_RULES.join('\n'),
@@ -249,12 +264,13 @@ async function createApp() {
 
   app.post('/api/ai/parse-voice', async (req, res) => {
     try {
-      const { audioBase64, mimeType, referenceDate, defaultCompetencia, cardNames } = req.body as {
+      const { audioBase64, mimeType, referenceDate, defaultCompetencia, cardNames, accountNames } = req.body as {
         audioBase64?: string;
         mimeType?: string;
         referenceDate?: string;
         defaultCompetencia?: string;
         cardNames?: string[];
+        accountNames?: string[];
       };
 
       if (!audioBase64 || typeof audioBase64 !== 'string' || audioBase64.trim().length < 20) {
@@ -292,9 +308,16 @@ async function createApp() {
       const cleanCards = Array.isArray(cardNames)
         ? cardNames.map((n) => String(n || '').trim()).filter(Boolean)
         : [];
+      const cleanAccounts = Array.isArray(accountNames)
+        ? accountNames.map((n) => String(n || '').trim()).filter(Boolean)
+        : [];
       const cardsContext =
         cleanCards.length > 0
           ? `\nCartões de crédito cadastrados do usuário: ${cleanCards.join(', ')}.`
+          : '';
+      const accountsContext =
+        cleanAccounts.length > 0
+          ? `\nContas bancárias cadastradas do usuário: ${cleanAccounts.join(', ')}.`
           : '';
 
       const response = await ai.models.generateContent({
@@ -308,7 +331,7 @@ async function createApp() {
               },
             },
             {
-              text: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.${cardsContext}\nTranscreva fielmente a fala em Português do Brasil no campo "transcricao" e extraia os dados estruturados do gasto ou recebimento falado no áudio.`,
+              text: `Data de referência (hoje): ${today}. Competência padrão: ${comp}.${cardsContext}${accountsContext}\nTranscreva fielmente a fala em Português do Brasil no campo "transcricao" e extraia os dados estruturados do gasto ou recebimento falado no áudio.`,
             },
           ],
         },

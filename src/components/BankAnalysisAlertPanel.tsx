@@ -239,6 +239,7 @@ export const BankAnalysisAlertPanel: React.FC<BankAnalysisAlertPanelProps> = ({
                     <p className="mt-0.5 text-xs text-slate-500 dark:text-slate-400 tabular-nums">
                       {formatDateBR(item.dataCompra)} · {item.formaPagamento}
                       {item.cartaoNome ? ` · ${item.cartaoNome}` : ''}
+                      {!item.cartaoNome && item.accountNome ? ` · ${item.accountNome}` : ''}
                     </p>
                   </div>
                   <span className="font-mono text-sm font-semibold text-amber-800 dark:text-amber-300 tabular-nums shrink-0">

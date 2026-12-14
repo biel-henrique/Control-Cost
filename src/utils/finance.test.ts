@@ -1,42 +1,59 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import type { BankAccountConfig, Lancamento } from '../types/finance';
 import {
   addMonthsToCompetencia,
   applyCardBillingToDraft,
   buildBankDisputeMessage,
   calculateCompetenciaForLancamento,
   calculateCreditCardCompetencia,
+  computeCardInvoiceSummary,
   computeCategoryVariation,
   computeDailySpendingPace,
   computeDashboardMetrics,
+  computeMonthInvoicesSummary,
   computeMonthlyEvolution,
   computePaymentMethodBreakdown,
   computePendingReconciliationSummary,
   computeStatementBalance,
+  detectCardPaymentSuggestion,
+  detectInternalTransferSuggestion,
   detectStatementFileKind,
   expandInstallments,
   extractInstallmentTag,
   filterLancamentos,
+  filterLancamentosByOrigin,
   filterPendingForReconciliation,
+  findCrossAccountMatchesForOnlyInStatement,
   formatCompetenciaLabel,
   formatCompetenciaSlash,
   getAvailableCompetencias,
+  getEffectiveBankAccountForLancamento,
+  getEffectiveCreditCardInvoiceCompetencia,
   getLancamentoPeriodMonth,
   getReconciliationInvoiceCompetencia,
   hasCentsRoundingDifference,
   isLancamentoIncludedInTotals,
   isWithinCentsTolerance,
+  mergeInvoicePaymentRecord,
+  normalizeBankAccounts,
   normalizeCreditCards,
   parseBankStatementText,
   parseBrazilianCurrency,
   parseOfxStatement,
+  recalculatePendingCreditLancamentosForCards,
   reconcileWithCentsTolerance,
+  removeInvoicePaymentEntry,
+  resolveBankAccount,
   resolveCreditCard,
   splitInstallmentAmounts,
+  suggestInvoiceCompetenciaFromDate,
+  validateBankAccount,
   validateCreditCard,
   validateExpenseDraft,
 } from './finance';
 import {
+  buildDemoSeedBankAccounts,
   buildDemoSeedCreditCards,
   buildDemoSeedLancamentos,
   buildSampleBankStatementCSV,
@@ -133,16 +150,17 @@ test('parseBankStatementText detects entradas vs saidas and computes statement b
 
 test('computeDashboardMetrics calculates totalReceitas, totalDespesas, balancoMes and keeps categories scoped to expenses', () => {
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
-  const overall = computeDashboardMetrics(seed, '2026-12', null);
+  const cards = buildDemoSeedCreditCards();
+  const overall = computeDashboardMetrics(seed, '2026-12', null, 'consumo', cards);
 
   assert.equal(overall.totalReceitas, 7450);
-  assert.equal(overall.totalDespesas, 1688.9);
-  assert.equal(overall.balancoMes, 5761.1);
+  assert.equal(overall.totalDespesas, 1853.9);
+  assert.equal(overall.balancoMes, 5596.1);
   assert.ok(overall.receitasByCategory.some((c) => c.categoria === 'Salário'));
   assert.equal(overall.byCategory.some((c) => c.categoria === 'Salário'), false);
   assert.equal(overall.upcomingInstallments[1].total, 340);
 
-  const streaming = computeDashboardMetrics(seed, '2026-12', 'Streaming');
+  const streaming = computeDashboardMetrics(seed, '2026-12', 'Streaming', 'consumo', cards);
   assert.deepEqual(
     streaming.merchantRanking.map((m) => m.estabelecimento),
     ['Netflix', 'Spotify', 'Amazon Prime']
@@ -151,30 +169,32 @@ test('computeDashboardMetrics calculates totalReceitas, totalDespesas, balancoMe
 
 test('computePaymentMethodBreakdown aggregates expenses across all payment methods accurately', () => {
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
-  const breakdown = computePaymentMethodBreakdown(seed, '2026-12');
+  const cards = buildDemoSeedCreditCards();
+  const breakdown = computePaymentMethodBreakdown(seed, '2026-12', 'consumo', cards);
 
   assert.equal(breakdown.length, 5);
   const byForma = new Map(breakdown.map((b) => [b.forma, b]));
-  assert.equal(byForma.get('Crédito')?.total, 622.1);
+  assert.equal(byForma.get('Crédito')?.total, 787.1);
   assert.equal(byForma.get('Débito')?.total, 524.8);
   assert.equal(byForma.get('Pix')?.total, 327.1);
   assert.equal(byForma.get('Boleto/Transferência')?.total, 129.9);
   assert.equal(byForma.get('Dinheiro')?.total, 85);
 
   const sumTotals = breakdown.reduce((acc, item) => acc + item.total, 0);
-  assert.equal(Math.round(sumTotals * 100) / 100, 1688.9);
+  assert.equal(Math.round(sumTotals * 100) / 100, 1853.9);
 });
 
 test('computeDailySpendingPace builds monotonic day 1..31 cumulative totals matching month totals', () => {
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
-  const pace = computeDailySpendingPace(seed, '2026-12');
+  const cards = buildDemoSeedCreditCards();
+  const pace = computeDailySpendingPace(seed, '2026-12', 'consumo', cards);
 
   assert.equal(pace.points.length, 31);
   assert.equal(pace.competenciaAnterior, '2026-11');
-  assert.equal(pace.totalAtual, 1688.9);
-  assert.equal(pace.totalAnterior, 1744.1);
-  assert.equal(pace.points[30].atualAcumulado, 1688.9);
-  assert.equal(pace.points[30].anteriorAcumulado, 1744.1);
+  assert.equal(pace.totalAtual, 1853.9);
+  assert.equal(pace.totalAnterior, 1579.1);
+  assert.equal(pace.points[30].atualAcumulado, 1853.9);
+  assert.equal(pace.points[30].anteriorAcumulado, 1579.1);
 
   for (let i = 1; i < pace.points.length; i++) {
     assert.ok(pace.points[i].atualAcumulado >= pace.points[i - 1].atualAcumulado);
@@ -184,14 +204,15 @@ test('computeDailySpendingPace builds monotonic day 1..31 cumulative totals matc
 
 test('computeMonthlyEvolution supports arbitrary non-consecutive months and computeCategoryVariation highlights reductions and increases', () => {
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
-  const available = getAvailableCompetencias(seed);
+  const cards = buildDemoSeedCreditCards();
+  const available = getAvailableCompetencias(seed, 'consumo', cards);
   assert.ok(available.includes('2026-09'));
   assert.ok(available.includes('2026-10'));
   assert.ok(available.includes('2026-11'));
   assert.ok(available.includes('2026-12'));
 
   // Non-consecutive comparison: Out/26 vs Dez/26
-  const evolution = computeMonthlyEvolution(seed, ['2026-12', '2026-10']);
+  const evolution = computeMonthlyEvolution(seed, ['2026-12', '2026-10'], 'consumo', cards);
   assert.deepEqual(
     evolution.map((e) => e.competencia),
     ['2026-10', '2026-12']
@@ -200,10 +221,10 @@ test('computeMonthlyEvolution supports arbitrary non-consecutive months and comp
   assert.equal(evolution[0].custo, 1757.7);
   assert.equal(evolution[0].saldo, 6242.3);
   assert.equal(evolution[1].recebido, 7450);
-  assert.equal(evolution[1].custo, 1688.9);
-  assert.equal(evolution[1].saldo, 5761.1);
+  assert.equal(evolution[1].custo, 1853.9);
+  assert.equal(evolution[1].saldo, 5596.1);
 
-  const variation = computeCategoryVariation(seed, '2026-12', '2026-11');
+  const variation = computeCategoryVariation(seed, '2026-12', '2026-11', 'consumo', cards);
   const alim = variation.find((v) => v.categoria === 'Alimentação');
   const compras = variation.find((v) => v.categoria === 'Compras');
   assert.equal(alim?.status, 'reducao'); // 630.8 vs 690
@@ -212,11 +233,22 @@ test('computeMonthlyEvolution supports arbitrary non-consecutive months and comp
 
 test('filterLancamentos filters by tipo (receita vs despesa) and validates input', () => {
   const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
-  const receitas = filterLancamentos(seed, { competencia: '2026-12', tipo: 'receita' });
+  const cards = buildDemoSeedCreditCards();
+  const receitas = filterLancamentos(seed, {
+    competencia: '2026-12',
+    viewMode: 'consumo',
+    creditCards: cards,
+    tipo: 'receita',
+  });
   assert.equal(receitas.length, 2);
 
-  const despesas = filterLancamentos(seed, { competencia: '2026-12', tipo: 'despesa' });
-  assert.equal(despesas.length, 14);
+  const despesas = filterLancamentos(seed, {
+    competencia: '2026-12',
+    viewMode: 'consumo',
+    creditCards: cards,
+    tipo: 'despesa',
+  });
+  assert.equal(despesas.length, 15);
 
   const errors = validateExpenseDraft({ tipo: 'receita', estabelecimento: '', valor: 0, dataCompra: 'invalid' });
   assert.ok(errors.length >= 3);
@@ -309,9 +341,14 @@ test('applyCardBillingToDraft resolves mentioned or default card and expandInsta
   assert.equal(normalized.find((c) => c.padrao)?.nome, 'Itaú');
 });
 
-test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, and parcelaInicial > 1 accurately without mutating records', () => {
+test('Consumo vs Caixa view modes group credit by invoice closing month and account items by transaction date', () => {
+  const cards = [
+    { id: 'c_nubank', nome: 'Nubank', diaFechamento: 29, diaVencimento: 5, padrao: true }, // closes 29, due 5 -> Consumo = competencia - 1
+    { id: 'c_itau', nome: 'Itaú', diaFechamento: 5, diaVencimento: 12, padrao: false }, // closes 5, due 12 -> Consumo = competencia
+  ];
+
   const sample = [
-    // Salary in 2026-12
+    // Salary in 2026-12 (non-credit -> always transaction date 2026-12)
     {
       id: 'rec_1',
       tipo: 'receita' as const,
@@ -329,7 +366,7 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
       conciliado: 'conciliado' as const,
       criadoEm: '2026-12-05T08:00:00.000Z',
     },
-    // Pix expense in 2026-12
+    // Pix expense in 2026-12 (non-credit -> transaction date 2026-12)
     {
       id: 'pix_1',
       tipo: 'despesa' as const,
@@ -347,26 +384,74 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
       conciliado: 'pendente' as const,
       criadoEm: '2026-12-10T10:00:00.000Z',
     },
-    // Single 1x credit card purchase on Dec 28 -> invoice due in Feb 2027
+    // Credit 1x on Nubank (closes 29, due 5) bought on 30/11/2026 -> invoice due Jan/2027 (2027-01):
+    // In Consumo: 2027-01 - 1 = 2026-12 (December closing!), while keeping dataCompra 2026-11-30
+    // In Caixa: 2027-01
     {
-      id: 'cc_late',
+      id: 'cc_nov30',
       tipo: 'despesa' as const,
-      dataCompra: '2026-12-28',
-      competencia: '2027-02',
-      estabelecimento: 'Restaurante Natal',
-      detalhe: 'Jantar',
+      dataCompra: '2026-11-30',
+      competencia: calculateCreditCardCompetencia('2026-11-30', cards[0]), // '2027-01'
+      estabelecimento: 'Restaurante Ciclo Dez',
+      detalhe: 'Jantar 30/11',
       categoria: 'Alimentação',
       subcategoria: 'Restaurantes',
       formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_nubank',
       cartaoNome: 'Nubank',
       parcelaAtual: 1,
       totalParcelas: 1,
       valor: 150,
       recorrente: false,
       conciliado: 'pendente' as const,
-      criadoEm: '2026-12-28T20:00:00.000Z',
+      criadoEm: '2026-11-30T20:00:00.000Z',
     },
-    // 3x credit installment bought on 2026-12-13 -> invoices shifted to Jan/Feb/Mar 2027 (legacy records without parcelaInicial)
+    // Credit 1x on Nubank bought on 30/12/2026 (after Dec 29 closing -> invoice due Feb/2027):
+    // In Consumo: 2027-02 - 1 = 2027-01 (January closing!)
+    // In Caixa: 2027-02
+    {
+      id: 'cc_dec30',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-30',
+      competencia: calculateCreditCardCompetencia('2026-12-30', cards[0]), // '2027-02'
+      estabelecimento: 'Farmácia Virada',
+      detalhe: 'Compra após fechamento',
+      categoria: 'Saúde',
+      subcategoria: 'Farmácia',
+      formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_nubank',
+      cartaoNome: 'Nubank',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 90,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-30T20:00:00.000Z',
+    },
+    // Same-month card Itaú (closes 5, due 12) bought on 08/12/2026 (after closing -> due Jan/2027):
+    // In Consumo: same as competencia = 2027-01!
+    {
+      id: 'cc_itau_after',
+      tipo: 'despesa' as const,
+      dataCompra: '2026-12-08',
+      competencia: calculateCreditCardCompetencia('2026-12-08', cards[1]), // '2027-01'
+      estabelecimento: 'Café Paulista',
+      detalhe: 'Após corte dia 5',
+      categoria: 'Alimentação',
+      subcategoria: 'Restaurantes',
+      formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_itau',
+      cartaoNome: 'Itaú',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 40,
+      recorrente: false,
+      conciliado: 'pendente' as const,
+      criadoEm: '2026-12-08T12:00:00.000Z',
+    },
+    // 3x credit installment on Nubank bought on 2026-12-13 -> invoices due Jan/Feb/Mar 2027:
+    // Consumo = Dez/2026 (1/3), Jan/2027 (2/3), Fev/2027 (3/3)
+    // Caixa   = Jan/2027 (1/3), Fev/2027 (2/3), Mar/2027 (3/3)
     {
       id: 'cc_inst_1',
       tipo: 'despesa' as const,
@@ -377,6 +462,7 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
       categoria: 'Compras',
       subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_nubank',
       cartaoNome: 'Nubank',
       parcelaAtual: 1,
       totalParcelas: 3,
@@ -396,6 +482,7 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
       categoria: 'Compras',
       subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_nubank',
       cartaoNome: 'Nubank',
       parcelaAtual: 2,
       totalParcelas: 3,
@@ -415,6 +502,7 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
       categoria: 'Compras',
       subcategoria: 'Vestuário & Calçados',
       formaPagamento: 'Crédito' as const,
+      cartaoId: 'c_nubank',
       cartaoNome: 'Nubank',
       parcelaAtual: 3,
       totalParcelas: 3,
@@ -426,23 +514,40 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
     },
   ];
 
-  // Single 1x credit purchase: Consumo = 2026-12, Caixa = 2027-02
-  assert.equal(getLancamentoPeriodMonth(sample[2], 'consumo'), '2026-12');
-  assert.equal(getLancamentoPeriodMonth(sample[2], 'caixa'), '2027-02');
+  assert.equal(sample[2].competencia, '2027-01');
+  assert.equal(sample[3].competencia, '2027-02');
+  assert.equal(sample[4].competencia, '2027-01');
 
-  // 3x installment bought on 2026-12-13:
+  // Non-credit items follow transaction date
+  assert.equal(getLancamentoPeriodMonth(sample[0], 'consumo', cards), '2026-12');
+  assert.equal(getLancamentoPeriodMonth(sample[1], 'consumo', cards), '2026-12');
+
+  // Nubank Nov 30 (due Jan/27) -> Consumo = Dec/26, Caixa = Jan/27
+  assert.equal(getLancamentoPeriodMonth(sample[2], 'consumo', cards), '2026-12');
+  assert.equal(getLancamentoPeriodMonth(sample[2], 'caixa', cards), '2027-01');
+
+  // Nubank Dec 30 (due Feb/27) -> Consumo = Jan/27, Caixa = Feb/27
+  assert.equal(getLancamentoPeriodMonth(sample[3], 'consumo', cards), '2027-01');
+  assert.equal(getLancamentoPeriodMonth(sample[3], 'caixa', cards), '2027-02');
+
+  // Itaú Dec 08 (due Jan/27, same-month card) -> Consumo = Jan/27, Caixa = Jan/27
+  assert.equal(getLancamentoPeriodMonth(sample[4], 'consumo', cards), '2027-01');
+  assert.equal(getLancamentoPeriodMonth(sample[4], 'caixa', cards), '2027-01');
+
+  // 3x installment on Nubank:
   // Consumo = Dez/2026 (1/3), Jan/2027 (2/3), Fev/2027 (3/3)
   // Caixa   = Jan/2027 (1/3), Fev/2027 (2/3), Mar/2027 (3/3)
-  assert.equal(getLancamentoPeriodMonth(sample[3], 'consumo'), '2026-12');
-  assert.equal(getLancamentoPeriodMonth(sample[4], 'consumo'), '2027-01');
-  assert.equal(getLancamentoPeriodMonth(sample[5], 'consumo'), '2027-02');
-  assert.equal(getLancamentoPeriodMonth(sample[3], 'caixa'), '2027-01');
-  assert.equal(getLancamentoPeriodMonth(sample[4], 'caixa'), '2027-02');
-  assert.equal(getLancamentoPeriodMonth(sample[5], 'caixa'), '2027-03');
+  assert.equal(getLancamentoPeriodMonth(sample[5], 'consumo', cards), '2026-12');
+  assert.equal(getLancamentoPeriodMonth(sample[6], 'consumo', cards), '2027-01');
+  assert.equal(getLancamentoPeriodMonth(sample[7], 'consumo', cards), '2027-02');
+  assert.equal(getLancamentoPeriodMonth(sample[5], 'caixa', cards), '2027-01');
+  assert.equal(getLancamentoPeriodMonth(sample[6], 'caixa', cards), '2027-02');
+  assert.equal(getLancamentoPeriodMonth(sample[7], 'caixa', cards), '2027-03');
 
   // Dashboard Metrics in 2026-12:
-  // Consumo includes Pix (200) + late 1x CC (150) + Centauro 1/3 (100) = 450
-  const consumoDec = computeDashboardMetrics(sample, '2026-12', null, 'consumo');
+  // Consumo includes Pix (200) + Nubank Nov 30 closing in Dec (150) + Centauro 1/3 (100) = 450
+  // (Excludes Dec 30 Nubank closing in Jan and Dec 08 Itaú closing in Jan!)
+  const consumoDec = computeDashboardMetrics(sample, '2026-12', null, 'consumo', cards);
   assert.equal(consumoDec.totalReceitas, 5000);
   assert.equal(consumoDec.totalDespesas, 450);
   assert.equal(consumoDec.balancoMes, 4550);
@@ -456,8 +561,25 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
     ]
   );
 
+  // Check exact match between Nubank Consumo total in Dez/2026 and Nubank Conciliação Fatura Jan/27 in Dez/2026!
+  const nubankReconcileDec = filterPendingForReconciliation(sample, '2026-12', {
+    docType: 'cartao',
+    cardId: 'c_nubank',
+    creditCards: cards,
+  });
+  const nubankConsumoDec = filterLancamentos(sample, {
+    competencia: '2026-12',
+    viewMode: 'consumo',
+    creditCards: cards,
+    formaPagamento: 'Crédito',
+  }).filter((i) => i.cartaoId === 'c_nubank');
+  assert.deepEqual(
+    nubankConsumoDec.map((i) => i.id).sort(),
+    nubankReconcileDec.map((i) => i.id).sort()
+  );
+
   // Caixa in 2026-12 includes ONLY Pix (200)
-  const caixaDec = computeDashboardMetrics(sample, '2026-12', null, 'caixa');
+  const caixaDec = computeDashboardMetrics(sample, '2026-12', null, 'caixa', cards);
   assert.equal(caixaDec.totalReceitas, 5000);
   assert.equal(caixaDec.totalDespesas, 200);
   assert.equal(caixaDec.balancoMes, 4800);
@@ -472,63 +594,79 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
   );
 
   // Payment breakdown & daily pace update with viewMode
-  const payConsumo = computePaymentMethodBreakdown(sample, '2026-12', 'consumo');
+  const payConsumo = computePaymentMethodBreakdown(sample, '2026-12', 'consumo', cards);
   assert.equal(payConsumo.find((p) => p.forma === 'Crédito')?.total, 250); // 150 + 100
-  const payCaixa = computePaymentMethodBreakdown(sample, '2026-12', 'caixa');
+  const payCaixa = computePaymentMethodBreakdown(sample, '2026-12', 'caixa', cards);
   assert.equal(payCaixa.find((p) => p.forma === 'Crédito'), undefined);
 
-  const paceConsumo = computeDailySpendingPace(sample, '2026-12', 'consumo');
-  const paceCaixa = computeDailySpendingPace(sample, '2026-12', 'caixa');
+  const paceConsumo = computeDailySpendingPace(sample, '2026-12', 'consumo', cards);
+  const paceCaixa = computeDailySpendingPace(sample, '2026-12', 'caixa', cards);
   assert.equal(paceConsumo.totalAtual, 450);
   assert.equal(paceCaixa.totalAtual, 200);
 
   // Evolution & available months reflect active mode
-  assert.deepEqual(getAvailableCompetencias(sample, 'consumo'), ['2026-12', '2027-01', '2027-02']);
-  assert.deepEqual(getAvailableCompetencias(sample, 'caixa'), [
+  assert.deepEqual(getAvailableCompetencias(sample, 'consumo', cards), [
+    '2026-12',
+    '2027-01',
+    '2027-02',
+  ]);
+  assert.deepEqual(getAvailableCompetencias(sample, 'caixa', cards), [
     '2026-12',
     '2027-01',
     '2027-02',
     '2027-03',
   ]);
 
-  const evoConsumo = computeMonthlyEvolution(sample, ['2026-12', '2027-01', '2027-02'], 'consumo');
+  const evoConsumo = computeMonthlyEvolution(
+    sample,
+    ['2026-12', '2027-01', '2027-02'],
+    'consumo',
+    cards
+  );
   assert.deepEqual(
     evoConsumo.map((p) => p.custo),
-    [450, 100, 100]
+    [450, 230, 100] // 2027-01 Consumo: 90 (Nubank Dec 30) + 40 (Itaú Dec 08) + 100 (Centauro 2/3) = 230
   );
 
   const evoCaixa = computeMonthlyEvolution(
     sample,
     ['2026-12', '2027-01', '2027-02', '2027-03'],
-    'caixa'
+    'caixa',
+    cards
   );
   assert.deepEqual(
     evoCaixa.map((p) => p.custo),
-    [200, 100, 250, 100]
+    [200, 290, 190, 100] // Jan: 150+40+100=290, Feb: 90+100=190, Mar: 100
   );
 
-  // List filtering in Consumo places 1/3 in Dec, 2/3 in Jan, 3/3 in Feb
+  // List filtering in Consumo places Nov 30 + Centauro 1/3 in Dec, Dec 30 + Itaú Dec 08 + Centauro 2/3 in Jan, Centauro 3/3 in Feb
+  assert.equal(
+    filterLancamentos(sample, { competencia: '2026-12', viewMode: 'consumo', creditCards: cards }).some(
+      (i) => i.id === 'cc_nov30' && i.dataCompra === '2026-11-30'
+    ),
+    true
+  );
   assert.deepEqual(
-    filterLancamentos(sample, { competencia: '2026-12', viewMode: 'consumo' })
+    filterLancamentos(sample, { competencia: '2026-12', viewMode: 'consumo', creditCards: cards })
       .filter((i) => i.estabelecimento === 'Centauro')
       .map((i) => i.parcelaAtual),
     [1]
   );
   assert.deepEqual(
-    filterLancamentos(sample, { competencia: '2027-01', viewMode: 'consumo' }).map(
-      (i) => `${i.estabelecimento} ${i.parcelaAtual}/${i.totalParcelas}`
-    ),
-    ['Centauro 2/3']
+    filterLancamentos(sample, { competencia: '2027-01', viewMode: 'consumo', creditCards: cards })
+      .filter((i) => i.estabelecimento === 'Centauro')
+      .map((i) => i.parcelaAtual),
+    [2]
   );
   assert.deepEqual(
-    filterLancamentos(sample, { competencia: '2027-02', viewMode: 'consumo' }).map(
+    filterLancamentos(sample, { competencia: '2027-02', viewMode: 'consumo', creditCards: cards }).map(
       (i) => `${i.estabelecimento} ${i.parcelaAtual}/${i.totalParcelas}`
     ),
     ['Centauro 3/3']
   );
 
-  // parcelaInicial > 1 (e.g., starting at 3/5 on 2026-12-13 -> 3/5 in Dec, 4/5 in Jan, 5/5 in Feb)
-  // Test both newly generated entries (with explicit parcelaInicial) and legacy entries (inferred via grupoParcelamentoId)
+  // parcelaInicial > 1 (e.g., remaining 3/5, 4/5, 5/5 on Nubank due Jan/Feb/Mar 2027)
+  // Consumo positions them directly in Dec/2026, Jan/2027, Feb/2027 from their invoice competence
   const generatedFrom3 = expandInstallments({
     tipo: 'despesa',
     dataCompra: '2026-12-13',
@@ -538,6 +676,7 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
     categoria: 'Compras',
     subcategoria: 'Eletrônicos',
     formaPagamento: 'Crédito',
+    cartaoId: 'c_nubank',
     cartaoNome: 'Nubank',
     parcelaAtual: 3,
     totalParcelas: 5,
@@ -548,38 +687,13 @@ test('Consumo vs Caixa view modes handle 1x credit, standard Nx installments, an
   }).map((entry, idx) => ({ ...entry, id: `gen_${idx}` }));
 
   assert.equal(generatedFrom3.length, 3);
-  assert.equal(generatedFrom3[0].parcelaInicial, 3);
   assert.deepEqual(
-    generatedFrom3.map((i) => getLancamentoPeriodMonth(i, 'consumo')),
+    generatedFrom3.map((i) => getLancamentoPeriodMonth(i, 'consumo', cards)),
     ['2026-12', '2027-01', '2027-02']
   );
-
-  // Legacy Firestore entries without `parcelaInicial` field sharing grupoParcelamentoId
-  const legacyFrom3 = generatedFrom3.map(({ parcelaInicial: _omit, ...rest }) => rest);
   assert.deepEqual(
-    filterLancamentos(legacyFrom3, { competencia: '2026-12', viewMode: 'consumo' }).map(
-      (i) => i.parcelaAtual
-    ),
-    [3]
-  );
-  assert.deepEqual(
-    filterLancamentos(legacyFrom3, { competencia: '2027-01', viewMode: 'consumo' }).map(
-      (i) => i.parcelaAtual
-    ),
-    [4]
-  );
-  assert.deepEqual(
-    filterLancamentos(legacyFrom3, { competencia: '2027-02', viewMode: 'consumo' }).map(
-      (i) => i.parcelaAtual
-    ),
-    [5]
-  );
-  // Caixa mode for legacyFrom3 still follows invoice competencia (Jan, Feb, Mar 2027)
-  assert.deepEqual(
-    filterLancamentos(legacyFrom3, { competencia: '2027-01', viewMode: 'caixa' }).map(
-      (i) => i.parcelaAtual
-    ),
-    [3]
+    generatedFrom3.map((i) => getLancamentoPeriodMonth(i, 'caixa', cards)),
+    ['2027-01', '2027-02', '2027-03']
   );
 });
 
@@ -1303,6 +1417,648 @@ test('filterPendingForReconciliation and computePendingReconciliationSummary clo
   assert.ok(disputeMsg.includes('cartão C6 Black'));
   assert.ok(disputeMsg.includes('Protocolo #1234'));
 });
+
+test('detectCardPaymentSuggestion recognizes card-payment terms and registered card names accurately', () => {
+  const cards = normalizeCreditCards([
+    { id: 'c_nubank', nome: 'Nubank', diaFechamento: 25, diaVencimento: 2, padrao: true },
+    { id: 'c_c6', nome: 'C6 Black', diaFechamento: 29, diaVencimento: 5, padrao: false },
+    { id: 'c_xp', nome: 'XP', diaFechamento: 28, diaVencimento: 5, padrao: false },
+    { id: 'c_itau', nome: 'Itaú', diaFechamento: 5, diaVencimento: 12, padrao: false },
+  ]);
+
+  const nubankHit = detectCardPaymentSuggestion('PAGAMENTO FATURA NUBANK', cards);
+  assert.equal(nubankHit.isSuggested, true);
+  assert.equal(nubankHit.suggestedCardId, 'c_nubank');
+
+  const c6Hit = detectCardPaymentSuggestion('PGTO CARTAO C6 BANK', cards);
+  assert.equal(c6Hit.isSuggested, true);
+  assert.equal(c6Hit.suggestedCardId, 'c_c6');
+
+  const xpHit = detectCardPaymentSuggestion('DEB AUT XP INVESTIMENTOS', cards);
+  assert.equal(xpHit.isSuggested, true);
+  assert.equal(xpHit.suggestedCardId, 'c_xp');
+
+  const genericHit = detectCardPaymentSuggestion('PGTO CARTAO DE CREDITO', cards);
+  assert.equal(genericHit.isSuggested, true);
+  assert.equal(genericHit.suggestedCardId, 'c_nubank'); // falls back to default card
+
+  // Should NOT false-match "experiencia" as "XP" or "ifood" as card payment
+  const nonCard = detectCardPaymentSuggestion('EXPERIENCIA GASTRONOMICA LTDA', cards);
+  assert.equal(nonCard.isSuggested, false);
+
+  const supermercado = detectCardPaymentSuggestion('PIX ENVIADO SUPERMERCADO DIA', cards);
+  assert.equal(supermercado.isSuggested, false);
+});
+
+test('suggestInvoiceCompetenciaFromDate maps statement payment date to its invoice month', () => {
+  assert.equal(suggestInvoiceCompetenciaFromDate('2027-01-02', '2026-12'), '2027-01');
+  assert.equal(suggestInvoiceCompetenciaFromDate('2026-12-12', '2026-11'), '2026-12');
+  assert.equal(suggestInvoiceCompetenciaFromDate('', '2026-12'), '2026-12');
+});
+
+test('cumulative partial payments, undo, and invoice status computation work without duplicating expenses', () => {
+  const cards = normalizeCreditCards([
+    { id: 'c_c6', nome: 'C6 Black', diaFechamento: 29, diaVencimento: 5, padrao: true },
+    { id: 'c_xp', nome: 'XP', diaFechamento: 10, diaVencimento: 15, padrao: false },
+  ]);
+
+  const lancamentos: Lancamento[] = [
+    {
+      id: 'l_1',
+      tipo: 'despesa',
+      dataCompra: '2026-12-10',
+      competencia: '2027-01',
+      estabelecimento: 'Mercado',
+      detalhe: '',
+      categoria: 'Alimentação',
+      subcategoria: 'Supermercado',
+      formaPagamento: 'Crédito',
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 1500,
+      recorrente: false,
+      conciliado: 'conciliado',
+      criadoEm: '2026-12-10T10:00:00Z',
+    },
+    {
+      id: 'l_2',
+      tipo: 'despesa',
+      dataCompra: '2026-12-18',
+      competencia: '2027-01',
+      estabelecimento: 'Eletrônicos',
+      detalhe: '',
+      categoria: 'Compras',
+      subcategoria: 'Eletrônicos',
+      formaPagamento: 'Crédito',
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 1000,
+      recorrente: false,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-18T10:00:00Z',
+    },
+    {
+      id: 'l_estornado',
+      tipo: 'despesa',
+      dataCompra: '2026-12-19',
+      competencia: '2027-01',
+      estabelecimento: 'Compra Estornada',
+      detalhe: '',
+      categoria: 'Outros',
+      subcategoria: 'Diversos',
+      formaPagamento: 'Crédito',
+      cartaoId: 'c_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 500,
+      recorrente: false,
+      conciliado: 'estornado',
+      criadoEm: '2026-12-19T10:00:00Z',
+    },
+  ];
+
+  // 1) Initial: Em aberto (R$ 2.500,00 total, ignoring estornado)
+  const openSummary = computeCardInvoiceSummary({
+    lancamentos,
+    card: cards[0],
+    allCards: cards,
+    competencia: '2027-01',
+    invoicePayments: [],
+  });
+  assert.equal(openSummary.totalFatura, 2500);
+  assert.equal(openSummary.valorPago, 0);
+  assert.equal(openSummary.restante, 2500);
+  assert.equal(openSummary.status, 'em_aberto');
+
+  // 2) First partial payment: R$ 1.500,00 -> Parcial, Restam R$ 1.000,00
+  const firstPayment = mergeInvoicePaymentRecord(null, {
+    card: cards[0],
+    competencia: '2027-01',
+    valor: 1500,
+    dataPagamento: '2026-12-28',
+    descricaoExtrato: 'PGTO PARCIAL FATURA C6',
+    paymentId: 'p1',
+  });
+  assert.equal(firstPayment.id, 'c_c6_2027-01');
+  assert.equal(firstPayment.valorPago, 1500);
+  assert.equal(firstPayment.pagamentos.length, 1);
+
+  const partialSummary = computeCardInvoiceSummary({
+    lancamentos,
+    card: cards[0],
+    allCards: cards,
+    competencia: '2027-01',
+    invoicePayments: [firstPayment],
+  });
+  assert.equal(partialSummary.status, 'parcial');
+  assert.equal(partialSummary.valorPago, 1500);
+  assert.equal(partialSummary.restante, 1000);
+
+  // 3) Second payment: R$ 999,96 (within R$ 0.05 tolerance -> Paga!)
+  const secondPayment = mergeInvoicePaymentRecord(firstPayment, {
+    card: cards[0],
+    competencia: '2027-01',
+    valor: 999.96,
+    dataPagamento: '2027-01-05',
+    descricaoExtrato: 'PAGAMENTO FATURA C6 BLACK',
+    paymentId: 'p2',
+  });
+  assert.equal(secondPayment.valorPago, 2499.96);
+  assert.equal(secondPayment.pagamentos.length, 2);
+
+  const monthSummaries = computeMonthInvoicesSummary(lancamentos, cards, '2027-01', [
+    secondPayment,
+  ]);
+  assert.equal(monthSummaries[0].status, 'paga');
+  assert.equal(monthSummaries[0].restante, 0);
+  assert.equal(monthSummaries[1].status, 'em_aberto');
+
+  // 4) Remove one partial entry and confirm reversion to parcial, then remove remaining -> null
+  const afterUndoP2 = removeInvoicePaymentEntry(secondPayment, 'p2');
+  assert.ok(afterUndoP2);
+  assert.equal(afterUndoP2.valorPago, 1500);
+  assert.equal(afterUndoP2.pagamentos.length, 1);
+
+  const afterUndoAll = removeInvoicePaymentEntry(afterUndoP2, 'p1');
+  assert.equal(afterUndoAll, null);
+});
+
+test('December credit card purchases never leak into November and stale records self-heal dynamically', () => {
+  const cards = buildDemoSeedCreditCards(); // Nubank: fecha 25, vence 2; Itaú: fecha 5, vence 12
+
+  // 1) Demo seed: zero December 2026 purchases appear when viewing November 2026 in Consumo or Caixa
+  const seed = buildDemoSeedLancamentos(new Date('2026-12-13T12:00:00Z'));
+  const novConsumo = filterLancamentos(seed, {
+    competencia: '2026-11',
+    viewMode: 'consumo',
+    creditCards: cards,
+  });
+  const novCaixa = filterLancamentos(seed, {
+    competencia: '2026-11',
+    viewMode: 'caixa',
+    creditCards: cards,
+  });
+  assert.equal(novConsumo.filter((i) => i.dataCompra.startsWith('2026-12')).length, 0);
+  assert.equal(novCaixa.filter((i) => i.dataCompra.startsWith('2026-12')).length, 0);
+
+  // 2) Nubank Dec 02-09 purchases -> due Jan/27 (2027-01), Consumo closing Dez/26 (2026-12)
+  const decNubankStale: Lancamento = {
+    id: 'stale_dec_nubank',
+    tipo: 'despesa',
+    dataCompra: '2026-12-05',
+    competencia: '2026-12', // stale competence saved by old seed/code
+    estabelecimento: 'Spotify',
+    detalhe: '',
+    categoria: 'Streaming',
+    subcategoria: 'Música',
+    formaPagamento: 'Crédito',
+    cartaoId: 'card_demo_nubank',
+    cartaoNome: 'Nubank',
+    parcelaAtual: 1,
+    totalParcelas: 1,
+    valor: 27.9,
+    recorrente: true,
+    conciliado: 'pendente',
+    criadoEm: '2026-12-05T10:00:00Z',
+  };
+  assert.equal(getEffectiveCreditCardInvoiceCompetencia(decNubankStale, cards), '2027-01');
+  assert.equal(getLancamentoPeriodMonth(decNubankStale, 'consumo', cards), '2026-12');
+  assert.equal(getLancamentoPeriodMonth(decNubankStale, 'caixa', cards), '2027-01');
+
+  // 3) Itaú Dec 09 (>= closing day 5) -> due Jan/27 (2027-01), Consumo closing Jan/27 (2027-01)
+  const decItauAfterClose: Lancamento = {
+    ...decNubankStale,
+    id: 'itau_dec_09',
+    dataCompra: '2026-12-09',
+    competencia: '2026-12',
+    cartaoId: 'card_demo_itau',
+    cartaoNome: 'Itaú',
+  };
+  assert.equal(getEffectiveCreditCardInvoiceCompetencia(decItauAfterClose, cards), '2027-01');
+  assert.equal(getLancamentoPeriodMonth(decItauAfterClose, 'consumo', cards), '2027-01');
+
+  // 4) Safety lock: single credit purchase (1x) can NEVER display earlier than its purchase month
+  const corruptedSingle: Lancamento = {
+    id: 'corrupted_1x',
+    tipo: 'despesa',
+    dataCompra: '2026-12-05',
+    competencia: '2026-11',
+    estabelecimento: 'Loja Teste',
+    detalhe: '',
+    categoria: 'Compras',
+    subcategoria: 'Diversos',
+    formaPagamento: 'Crédito',
+    parcelaAtual: 1,
+    totalParcelas: 1,
+    valor: 50,
+    recorrente: false,
+    conciliado: 'pendente',
+    criadoEm: '2026-12-05T10:00:00Z',
+  };
+  assert.equal(getLancamentoPeriodMonth(corruptedSingle, 'consumo', []), '2026-12');
+});
+
+test('recalculatePendingCreditLancamentosForCards updates pending entries on card rule edits and preserves non-pending ones', () => {
+  const prevCards = normalizeCreditCards([
+    { id: 'c_itau', nome: 'Itaú', diaFechamento: 5, diaVencimento: 12, padrao: true },
+  ]);
+  const nextCards = normalizeCreditCards([
+    { id: 'c_itau', nome: 'Itaú Personnalité', diaFechamento: 15, diaVencimento: 22, padrao: true },
+  ]);
+
+  const items: Lancamento[] = [
+    {
+      id: 'p_pending_1x',
+      tipo: 'despesa',
+      dataCompra: '2026-12-10',
+      competencia: '2027-01', // was >= day 5; now < day 15 -> 2026-12
+      estabelecimento: 'Restaurante',
+      detalhe: '',
+      categoria: 'Alimentação',
+      subcategoria: 'Restaurantes',
+      formaPagamento: 'Crédito',
+      cartaoId: 'c_itau',
+      cartaoNome: 'Itaú',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 80,
+      recorrente: false,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-10T12:00:00Z',
+    },
+    {
+      id: 'p_pending_inst2',
+      tipo: 'despesa',
+      dataCompra: '2026-12-10',
+      competencia: '2027-02', // was 2027-01 + 1; now 2026-12 + 1 -> 2027-01
+      estabelecimento: 'Loja',
+      detalhe: '',
+      categoria: 'Compras',
+      subcategoria: 'Diversos',
+      formaPagamento: 'Crédito',
+      cartaoId: 'c_itau',
+      cartaoNome: 'Itaú',
+      parcelaAtual: 2,
+      parcelaInicial: 1,
+      totalParcelas: 2,
+      valor: 150,
+      recorrente: false,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-10T12:00:00Z',
+    },
+    {
+      id: 'p_conciliado',
+      tipo: 'despesa',
+      dataCompra: '2026-12-10',
+      competencia: '2027-01',
+      estabelecimento: 'Já Conciliado',
+      detalhe: '',
+      categoria: 'Outros',
+      subcategoria: 'Diversos',
+      formaPagamento: 'Crédito',
+      cartaoId: 'c_itau',
+      cartaoNome: 'Itaú',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 50,
+      recorrente: false,
+      conciliado: 'conciliado',
+      criadoEm: '2026-12-10T12:00:00Z',
+    },
+  ];
+
+  const updates = recalculatePendingCreditLancamentosForCards(items, prevCards, nextCards);
+  assert.deepEqual(updates, [
+    { id: 'p_pending_1x', competencia: '2026-12', cartaoNome: 'Itaú Personnalité' },
+    { id: 'p_pending_inst2', competencia: '2027-01', cartaoNome: 'Itaú Personnalité' },
+  ]);
+});
+
+test('bank accounts normalization, validation, resolution, and legacy fallback work cleanly', () => {
+  const seedAccounts = buildDemoSeedBankAccounts();
+  assert.equal(seedAccounts.length, 3);
+  assert.equal(seedAccounts.filter((a) => a.padrao).length, 1);
+
+  const normalized = normalizeBankAccounts(seedAccounts, 'acc_demo_c6');
+  assert.equal(normalized.filter((a) => a.padrao).length, 1);
+  assert.equal(normalized.find((a) => a.padrao)?.id, 'acc_demo_c6');
+
+  assert.equal(validateBankAccount({ nome: '' }, normalized).length, 1);
+  assert.equal(validateBankAccount({ nome: 'c6 bank' }, normalized).length, 1);
+  assert.equal(validateBankAccount({ nome: 'C6 Bank' }, normalized, 'acc_demo_c6').length, 0);
+
+  assert.equal(
+    resolveBankAccount(normalized, { rawText: 'pix do itau 50' })?.id,
+    'acc_demo_itau'
+  );
+  assert.equal(
+    resolveBankAccount(normalized, { accountNome: 'Nubank' })?.id,
+    'acc_demo_nubank'
+  );
+  assert.equal(resolveBankAccount(normalized, { rawText: 'mercado 80 pix' })?.id, 'acc_demo_c6');
+
+  // Legacy sight entry without accountId/accountNome resolves to default account
+  const legacyPix: Lancamento = {
+    id: 'leg_pix',
+    tipo: 'despesa',
+    dataCompra: '2026-12-10',
+    competencia: '2026-12',
+    estabelecimento: 'Padaria',
+    detalhe: '',
+    categoria: 'Alimentação',
+    subcategoria: 'Padaria',
+    formaPagamento: 'Pix',
+    parcelaAtual: 1,
+    totalParcelas: 1,
+    valor: 25,
+    recorrente: false,
+    conciliado: 'pendente',
+    criadoEm: '2026-12-10T10:00:00Z',
+  };
+  assert.equal(getEffectiveBankAccountForLancamento(legacyPix, normalized)?.id, 'acc_demo_c6');
+
+  // Credit card entry has no bank account
+  const creditItem: Lancamento = {
+    ...legacyPix,
+    id: 'cc_item',
+    formaPagamento: 'Crédito',
+    cartaoId: 'card_demo_nubank',
+    cartaoNome: 'Nubank',
+  };
+  assert.equal(getEffectiveBankAccountForLancamento(creditItem, normalized), null);
+});
+
+test('applyCardBillingToDraft disambiguates card vs bank account when same bank exists in both', () => {
+  const cards = normalizeCreditCards([
+    { id: 'card_c6', nome: 'C6 Black', diaFechamento: 25, diaVencimento: 5, padrao: true },
+    { id: 'card_itau', nome: 'Itaú', diaFechamento: 5, diaVencimento: 12, padrao: false },
+  ]);
+  const accounts: BankAccountConfig[] = normalizeBankAccounts([
+    { id: 'acc_itau', nome: 'Itaú', cor: '#EA580C', padrao: true },
+    { id: 'acc_c6', nome: 'C6 Bank', cor: '#334155', padrao: false },
+  ]);
+
+  // "pix do C6" -> must link C6 Bank account and clear card fields
+  const pixC6 = applyCardBillingToDraft(
+    {
+      tipo: 'despesa',
+      dataCompra: '2026-12-12',
+      competencia: '2026-12',
+      estabelecimento: 'Padaria',
+      detalhe: 'Café',
+      categoria: 'Alimentação',
+      subcategoria: 'Padaria',
+      formaPagamento: 'Pix',
+      cartaoId: 'card_c6',
+      cartaoNome: 'C6 Black',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 45,
+      recorrente: false,
+      conciliado: 'pendente',
+    },
+    cards,
+    '45 padaria no pix do C6',
+    accounts
+  );
+  assert.equal(pixC6.formaPagamento, 'Pix');
+  assert.equal(pixC6.accountId, 'acc_c6');
+  assert.equal(pixC6.accountNome, 'C6 Bank');
+  assert.equal(pixC6.cartaoId, undefined);
+  assert.equal(pixC6.cartaoNome, undefined);
+
+  // "crédito C6" -> must link C6 Black card and clear account fields
+  const creditC6 = applyCardBillingToDraft(
+    {
+      tipo: 'despesa',
+      dataCompra: '2026-12-12',
+      competencia: '2026-12',
+      estabelecimento: 'Restaurante',
+      detalhe: 'Almoço',
+      categoria: 'Alimentação',
+      subcategoria: 'Restaurantes',
+      formaPagamento: 'Crédito',
+      accountId: 'acc_c6',
+      accountNome: 'C6 Bank',
+      parcelaAtual: 1,
+      totalParcelas: 2,
+      valor: 200,
+      valorEhTotal: true,
+      recorrente: false,
+      conciliado: 'pendente',
+    },
+    cards,
+    '200 restaurante no crédito C6 em 2x',
+    accounts
+  );
+  assert.equal(creditC6.formaPagamento, 'Crédito');
+  assert.equal(creditC6.cartaoId, 'card_c6');
+  assert.equal(creditC6.cartaoNome, 'C6 Black');
+  assert.equal(creditC6.accountId, undefined);
+  assert.equal(creditC6.accountNome, undefined);
+
+  const expandedCredit = expandInstallments(creditC6);
+  assert.equal(expandedCredit.length, 2);
+  assert.equal(expandedCredit[0].accountId, undefined);
+  assert.equal(expandedCredit[0].cartaoId, 'card_c6');
+
+  const expandedPix = expandInstallments(pixC6);
+  assert.equal(expandedPix[0].accountId, 'acc_c6');
+  assert.equal(expandedPix[0].accountNome, 'C6 Bank');
+});
+
+test('reconciliation scopes per bank account, detects cross-account moves, detects internal transfers, and filters origins', () => {
+  const accounts = normalizeBankAccounts([
+    { id: 'acc_itau', nome: 'Itaú', cor: '#EA580C', padrao: true },
+    { id: 'acc_c6', nome: 'C6 Bank', cor: '#334155', padrao: false },
+  ]);
+  const cards = normalizeCreditCards([
+    { id: 'card_nubank', nome: 'Nubank', diaFechamento: 25, diaVencimento: 2, padrao: true },
+  ]);
+
+  const items: Lancamento[] = [
+    {
+      id: 'l_itau_pix',
+      tipo: 'despesa',
+      dataCompra: '2026-12-10',
+      competencia: '2026-12',
+      estabelecimento: 'Padaria Real',
+      detalhe: '',
+      categoria: 'Alimentação',
+      subcategoria: 'Padaria',
+      formaPagamento: 'Pix',
+      accountId: 'acc_itau',
+      accountNome: 'Itaú',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 30,
+      recorrente: false,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-10T08:00:00Z',
+    },
+    {
+      id: 'l_c6_cinemark',
+      tipo: 'despesa',
+      dataCompra: '2026-12-11',
+      competencia: '2026-12',
+      estabelecimento: 'Cinemark',
+      detalhe: 'Ingressos',
+      categoria: 'Lazer',
+      subcategoria: 'Cinema',
+      formaPagamento: 'Débito',
+      accountId: 'acc_c6',
+      accountNome: 'C6 Bank',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 64.9,
+      recorrente: false,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-11T19:00:00Z',
+    },
+    {
+      id: 'l_legacy_no_account',
+      tipo: 'receita',
+      dataCompra: '2026-12-05',
+      competencia: '2026-12',
+      estabelecimento: 'Salário',
+      detalhe: '',
+      categoria: 'Salário',
+      subcategoria: 'Salário Mensal',
+      formaPagamento: 'Transferência',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 5000,
+      recorrente: true,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-05T08:00:00Z',
+    },
+    {
+      id: 'l_card_nubank',
+      tipo: 'despesa',
+      dataCompra: '2026-12-08',
+      competencia: '2027-01',
+      estabelecimento: 'Netflix',
+      detalhe: '',
+      categoria: 'Streaming',
+      subcategoria: 'Vídeo',
+      formaPagamento: 'Crédito',
+      cartaoId: 'card_nubank',
+      cartaoNome: 'Nubank',
+      parcelaAtual: 1,
+      totalParcelas: 1,
+      valor: 55.9,
+      recorrente: true,
+      conciliado: 'pendente',
+      criadoEm: '2026-12-08T10:00:00Z',
+    },
+  ];
+
+  // Per-account reconciliation summary
+  const summary = computePendingReconciliationSummary(items, '2026-12', cards, accounts);
+  assert.equal(summary.contaCount, 3);
+  assert.deepEqual(
+    summary.accounts.map((a) => ({ id: a.account.id, count: a.count })),
+    [
+      { id: 'acc_itau', count: 2 }, // l_itau_pix + l_legacy_no_account
+      { id: 'acc_c6', count: 1 }, // l_c6_cinemark
+    ]
+  );
+
+  const itauPending = filterPendingForReconciliation(items, '2026-12', {
+    docType: 'conta',
+    creditCards: cards,
+    accountId: 'acc_itau',
+    bankAccounts: accounts,
+  });
+  assert.deepEqual(
+    itauPending.map((i) => i.id),
+    ['l_itau_pix', 'l_legacy_no_account']
+  );
+
+  // Cross-account detection when Cinemark appears in Itaú statement (including +R$0.01 rounding)
+  const crossMatches = findCrossAccountMatchesForOnlyInStatement(
+    [
+      {
+        statementLineId: 'stmt_cinemark',
+        tipo: 'despesa',
+        dataCompra: '2026-12-11',
+        competencia: '2026-12',
+        descricaoExtrato: 'COMPRA CARTAO DEB CINEMARK SP',
+        estabelecimento: 'Cinemark',
+        detalhe: '',
+        categoria: 'Lazer',
+        subcategoria: 'Cinema',
+        formaPagamento: 'Débito',
+        valor: 64.91,
+        recorrente: false,
+      },
+    ],
+    items,
+    accounts[0], // Itaú selected
+    accounts
+  );
+  assert.ok(crossMatches.stmt_cinemark);
+  assert.equal(crossMatches.stmt_cinemark.lancamento.id, 'l_c6_cinemark');
+  assert.equal(crossMatches.stmt_cinemark.previousAccount?.id, 'acc_c6');
+  assert.equal(crossMatches.stmt_cinemark.ajusteCentavos, true);
+
+  // Internal transfer detection
+  const sameOwnerHit = detectInternalTransferSuggestion(
+    'PIX ENVIADO MESMA TITULARIDADE C6',
+    accounts,
+    'acc_itau',
+    'Conta Demonstração'
+  );
+  assert.equal(sameOwnerHit.isSuggested, true);
+  assert.equal(sameOwnerHit.suggestedCounterpartAccountId, 'acc_c6');
+
+  const cdbHit = detectInternalTransferSuggestion('APLICACAO CDB DI', accounts, 'acc_itau');
+  assert.equal(cdbHit.isSuggested, true);
+
+  const ownNameHit = detectInternalTransferSuggestion(
+    'PIX ENVIADO JOAO SILVA',
+    accounts,
+    'acc_itau',
+    'João Silva'
+  );
+  assert.equal(ownNameHit.isSuggested, true);
+
+  const cardInvoiceShouldYield = detectInternalTransferSuggestion(
+    'PAGAMENTO FATURA NUBANK',
+    accounts,
+    'acc_itau'
+  );
+  assert.equal(cardInvoiceShouldYield.isSuggested, false);
+
+  // Origin filter checks (All, Conta specific, Cartão specific)
+  assert.equal(filterLancamentosByOrigin(items, 'todas', cards, accounts).length, 4);
+  assert.deepEqual(
+    filterLancamentosByOrigin(items, 'account:acc_itau', cards, accounts).map((i) => i.id),
+    ['l_itau_pix', 'l_legacy_no_account']
+  );
+  assert.deepEqual(
+    filterLancamentosByOrigin(items, 'card:card_nubank', cards, accounts).map((i) => i.id),
+    ['l_card_nubank']
+  );
+  assert.deepEqual(
+    filterLancamentos(items, {
+      competencia: '2026-12',
+      viewMode: 'consumo',
+      creditCards: cards,
+      bankAccounts: accounts,
+      originFilter: 'account:acc_c6',
+    }).map((i) => i.id),
+    ['l_c6_cinemark']
+  );
+});
+
+
+
 
 
 

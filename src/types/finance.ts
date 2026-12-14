@@ -29,6 +29,8 @@ export interface Lancamento {
   formaPagamento: FormaPagamento;
   cartaoId?: string;
   cartaoNome?: string;
+  accountId?: string;
+  accountNome?: string;
   parcelaAtual: number;
   parcelaInicial?: number;
   totalParcelas: number;
@@ -52,6 +54,8 @@ export interface ParsedExpenseDraft {
   formaPagamento: FormaPagamento;
   cartaoId?: string;
   cartaoNome?: string;
+  accountId?: string;
+  accountNome?: string;
   parcelaAtual: number;
   totalParcelas: number;
   valor: number;
@@ -72,6 +76,40 @@ export interface UserCardsConfig {
   cards: CreditCardConfig[];
   updatedAt: string;
 }
+
+export interface BankAccountConfig {
+  id: string;
+  nome: string;
+  cor: string;
+  padrao: boolean;
+}
+
+export interface AccountTransferRecord {
+  id: string;
+  competencia: string; // YYYY-MM
+  data: string; // YYYY-MM-DD
+  valor: number;
+  tipoMovimento: 'saida' | 'entrada';
+  origemAccountId: string;
+  origemAccountNome: string;
+  destinoAccountId?: string;
+  destinoAccountNome?: string;
+  descricaoExtrato: string;
+  criadoEm: string;
+}
+
+export type OriginFilterValue = 'todas' | `account:${string}` | `card:${string}`;
+
+export const BANK_ACCOUNT_COLORS = [
+  { label: 'Verde Petróleo', hex: '#0F766E' },
+  { label: 'Laranja', hex: '#EA580C' },
+  { label: 'Roxo', hex: '#7C3AED' },
+  { label: 'Grafite', hex: '#334155' },
+  { label: 'Azul', hex: '#0284C7' },
+  { label: 'Esmeralda', hex: '#059669' },
+  { label: 'Carmim', hex: '#E11D48' },
+  { label: 'Âmbar', hex: '#D97706' },
+] as const;
 
 export interface BankStatementLine {
   id: string;
@@ -95,12 +133,19 @@ export interface ReconciliationMatch {
   diferencaCentavos?: number;
   confianca: 'alta' | 'media';
   motivo: string;
+  crossAccountCorrected?: boolean;
+  previousAccountId?: string;
+  previousAccountNome?: string;
+  targetAccountId?: string;
+  targetAccountNome?: string;
 }
 
 export interface ReconciliationUpdateItem {
   id: string;
   descricaoExtrato: string;
   valorAjustado?: number;
+  accountId?: string;
+  accountNome?: string;
 }
 
 export interface StatementOnlyItem {
@@ -126,6 +171,44 @@ export interface ReconciliationResult {
 export interface UserApiConfig {
   geminiApiKey: string;
   updatedAt: string;
+}
+
+export interface UserDisplayPreferences {
+  showCaixaMode: boolean;
+  updatedAt: string;
+}
+
+export type InvoiceStatus = 'paga' | 'parcial' | 'em_aberto';
+
+export interface InvoicePaymentEntry {
+  id: string;
+  valor: number;
+  dataPagamento: string; // YYYY-MM-DD
+  descricaoExtrato: string;
+  registradoEm: string; // ISO
+}
+
+export interface InvoicePaymentRecord {
+  id: string; // `${cardId}_${competencia}`
+  cardId: string;
+  cardNome: string;
+  competencia: string; // YYYY-MM (vencimento da fatura)
+  valorPago: number;
+  dataPagamento: string;
+  descricaoExtrato: string;
+  pagamentos: InvoicePaymentEntry[];
+  updatedAt: string;
+}
+
+export interface InvoiceCardSummary {
+  card: CreditCardConfig;
+  competencia: string;
+  totalFatura: number;
+  valorPago: number;
+  restante: number;
+  status: InvoiceStatus;
+  lancamentosCount: number;
+  paymentRecord: InvoicePaymentRecord | null;
 }
 
 export const FORMAS_PAGAMENTO: FormaPagamento[] = [

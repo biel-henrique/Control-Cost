@@ -1,13 +1,21 @@
 import {
+  BANK_ACCOUNT_COLORS,
+  BankAccountConfig,
   BankStatementLine,
   ConciliacaoStatus,
   CreditCardConfig,
   FormaPagamento,
   getCategoryColor,
+  InvoiceCardSummary,
+  InvoicePaymentEntry,
+  InvoicePaymentRecord,
+  InvoiceStatus,
   Lancamento,
+  OriginFilterValue,
   ParsedExpenseDraft,
   ReconciliationMatch,
   ReconciliationResult,
+  StatementOnlyItem,
   TipoLancamento,
   ViewMode,
 } from '../types/finance';
@@ -213,6 +221,8 @@ export function expandInstallments(
       formaPagamento: draft.formaPagamento || (tipo === 'receita' ? 'Pix' : 'Crédito'),
       ...(isCreditExpense && draft.cartaoId ? { cartaoId: draft.cartaoId } : {}),
       ...(isCreditExpense && draft.cartaoNome ? { cartaoNome: draft.cartaoNome.trim() } : {}),
+      ...(!isCreditExpense && draft.accountId ? { accountId: draft.accountId } : {}),
+      ...(!isCreditExpense && draft.accountNome ? { accountNome: draft.accountNome.trim() } : {}),
       parcelaAtual: parcelaNum,
       ...(totalParcelas > 1 ? { parcelaInicial: startParcela } : {}),
       totalParcelas,
@@ -345,6 +355,179 @@ export function resolveCreditCard(
   return getDefaultCreditCard(cards);
 }
 
+const GENERIC_BANK_ACCOUNT_TOKENS = new Set([
+  'banco',
+  'bank',
+  'conta',
+  'corrente',
+  'poupanca',
+  'digital',
+  'de',
+  'do',
+  'da',
+  'dos',
+  'das',
+  'sa',
+]);
+
+function getBankAccountBrandTokens(accountName: string): string[] {
+  const all = normalizeSearchToken(accountName)
+    .split(/[^a-z0-9]+/)
+    .filter(Boolean);
+  const specific = all.filter((t) => !GENERIC_BANK_ACCOUNT_TOKENS.has(t));
+  return specific.length > 0 ? specific : all;
+}
+
+function textMentionsBankAccount(haystackNorm: string, accountName: string): boolean {
+  const fullNorm = normalizeSearchToken(accountName);
+  if (!haystackNorm || !fullNorm) return false;
+  if (textMentionsCardName(haystackNorm, fullNorm)) return true;
+  const brandTokens = getBankAccountBrandTokens(accountName);
+  if (brandTokens.length === 0) return false;
+  return brandTokens.every(
+    (tok) => tok.length >= 2 && textMentionsCardName(haystackNorm, tok)
+  );
+}
+
+export function normalizeBankAccounts(
+  accounts: BankAccountConfig[],
+  preferredDefaultId?: string
+): BankAccountConfig[] {
+  const cleaned = accounts
+    .filter((a) => a && a.nome && a.nome.trim())
+    .map((a, idx) => ({
+      id: a.id,
+      nome: a.nome.trim(),
+      cor:
+        typeof a.cor === 'string' && a.cor.trim()
+          ? a.cor.trim()
+          : BANK_ACCOUNT_COLORS[idx % BANK_ACCOUNT_COLORS.length].hex,
+      padrao: Boolean(a.padrao),
+    }));
+
+  if (cleaned.length === 0) return [];
+
+  const defaultId =
+    preferredDefaultId && cleaned.some((a) => a.id === preferredDefaultId)
+      ? preferredDefaultId
+      : cleaned.find((a) => a.padrao)?.id || cleaned[0].id;
+
+  return cleaned.map((a) => ({
+    ...a,
+    padrao: a.id === defaultId,
+  }));
+}
+
+export function validateBankAccount(
+  input: { nome?: string; cor?: string },
+  existingAccounts: BankAccountConfig[] = [],
+  editingId?: string
+): string[] {
+  const errors: string[] = [];
+  const nome = (input.nome || '').trim();
+  if (!nome) {
+    errors.push('Informe o nome do banco ou conta (ex.: Itaú, C6 Bank, Nubank).');
+  } else {
+    const normName = normalizeSearchToken(nome);
+    const duplicate = existingAccounts.some(
+      (a) => a.id !== editingId && normalizeSearchToken(a.nome) === normName
+    );
+    if (duplicate) {
+      errors.push(`Já existe uma conta cadastrada com o nome "${nome}".`);
+    }
+  }
+  return errors;
+}
+
+export function getDefaultBankAccount(
+  accounts: BankAccountConfig[]
+): BankAccountConfig | null {
+  if (!accounts || accounts.length === 0) return null;
+  return accounts.find((a) => a.padrao) || accounts[0];
+}
+
+export function resolveBankAccount(
+  accounts: BankAccountConfig[],
+  options?: { accountId?: string; accountNome?: string; rawText?: string }
+): BankAccountConfig | null {
+  if (!accounts || accounts.length === 0) return null;
+
+  if (options?.accountId) {
+    const byId = accounts.find((a) => a.id === options.accountId);
+    if (byId) return byId;
+  }
+
+  const sortedByLength = [...accounts].sort((a, b) => b.nome.length - a.nome.length);
+
+  if (options?.accountNome && options.accountNome.trim()) {
+    const normMention = normalizeSearchToken(options.accountNome);
+    const exact = sortedByLength.find((a) => normalizeSearchToken(a.nome) === normMention);
+    if (exact) return exact;
+
+    const byBrand = sortedByLength.find(
+      (a) =>
+        textMentionsBankAccount(normMention, a.nome) ||
+        textMentionsCardName(normalizeSearchToken(a.nome), normMention)
+    );
+    if (byBrand) return byBrand;
+  }
+
+  if (options?.rawText && options.rawText.trim()) {
+    const normText = normalizeSearchToken(options.rawText);
+    const exactFull = sortedByLength.find((a) =>
+      textMentionsCardName(normText, normalizeSearchToken(a.nome))
+    );
+    if (exactFull) return exactFull;
+
+    const byBrand = sortedByLength.find((a) => textMentionsBankAccount(normText, a.nome));
+    if (byBrand) return byBrand;
+  }
+
+  return getDefaultBankAccount(accounts);
+}
+
+/**
+ * Resolves the effective bank account for a non-credit lancamento.
+ * Legacy sight/income entries without `accountId`/`accountNome` (or pointing to
+ * a removed account) fall back cleanly to the user's primary (`padrao`) account.
+ */
+export function getEffectiveBankAccountForLancamento(
+  item: Pick<Lancamento, 'tipo' | 'formaPagamento' | 'accountId' | 'accountNome'>,
+  bankAccounts: BankAccountConfig[] = []
+): BankAccountConfig | null {
+  if (item.tipo !== 'receita' && item.formaPagamento === 'Crédito') {
+    return null;
+  }
+  if (!bankAccounts || bankAccounts.length === 0) return null;
+
+  if (item.accountId) {
+    const byId = bankAccounts.find((a) => a.id === item.accountId);
+    if (byId) return byId;
+  }
+
+  if (item.accountNome && item.accountNome.trim()) {
+    const itemNorm = normalizeSearchToken(item.accountNome);
+    const byName = bankAccounts.find((a) => normalizeSearchToken(a.nome) === itemNorm);
+    if (byName) return byName;
+  }
+
+  return getDefaultBankAccount(bankAccounts);
+}
+
+/**
+ * Matches a sight/income lancamento to a specific registered BankAccountConfig.
+ */
+export function isBankAccountReconciliationItem(
+  item: Pick<Lancamento, 'tipo' | 'formaPagamento' | 'accountId' | 'accountNome'>,
+  account: BankAccountConfig,
+  allAccounts: BankAccountConfig[] = []
+): boolean {
+  if (!isAccountReconciliationItem(item)) return false;
+  if (!allAccounts || allAccounts.length === 0) return true;
+  const effective = getEffectiveBankAccountForLancamento(item, allAccounts);
+  return Boolean(effective && effective.id === account.id);
+}
+
 /**
  * Regra de cálculo de competência da fatura de cartão de crédito:
  * - Se diaCompra >= diaFechamento -> entra no próximo ciclo (+1 mês)
@@ -381,10 +564,14 @@ export function calculateCompetenciaForLancamento(params: {
   return calculateCreditCardCompetencia(params.dataCompra, params.card);
 }
 
+const SIGHT_PAYMENT_TEXT_REGEX =
+  /\b(debito|débito|pix|dinheiro|boleto|transferencia|transferência|ted|doc|conta)\b/i;
+
 export function applyCardBillingToDraft(
   draft: ParsedExpenseDraft,
   cards: CreditCardConfig[],
-  rawText?: string
+  rawText?: string,
+  bankAccounts: BankAccountConfig[] = []
 ): ParsedExpenseDraft {
   if (!draft || typeof draft !== 'object') {
     throw new Error(
@@ -392,12 +579,21 @@ export function applyCardBillingToDraft(
     );
   }
   const safeCards = Array.isArray(cards) ? cards : [];
+  const safeAccounts = Array.isArray(bankAccounts) ? bankAccounts : [];
   const isReceita = draft.tipo === 'receita';
+
   if (isReceita) {
+    const resolvedAcc = resolveBankAccount(safeAccounts, {
+      accountId: draft.accountId,
+      accountNome: draft.accountNome,
+      rawText,
+    });
     return {
       ...draft,
       cartaoId: undefined,
       cartaoNome: undefined,
+      accountId: resolvedAcc?.id,
+      accountNome: resolvedAcc?.nome,
       competencia: calculateCompetenciaForLancamento({
         dataCompra: draft.dataCompra,
         formaPagamento: draft.formaPagamento,
@@ -405,6 +601,8 @@ export function applyCardBillingToDraft(
       }),
     };
   }
+
+  const explicitSightInText = Boolean(rawText && SIGHT_PAYMENT_TEXT_REGEX.test(rawText));
 
   // If user mentioned a registered card name in text/voice, ensure Crédito is selected unless they explicitly said débito/pix/etc.
   const matchedExplicitCard =
@@ -426,18 +624,23 @@ export function applyCardBillingToDraft(
   const effectiveForma: FormaPagamento =
     draft.formaPagamento === 'Crédito'
       ? 'Crédito'
-      : matchedExplicitCard &&
-        rawText &&
-        !/\b(debito|débito|pix|dinheiro|boleto|transferencia|transferência)\b/i.test(rawText)
+      : matchedExplicitCard && rawText && !explicitSightInText
       ? 'Crédito'
       : draft.formaPagamento;
 
   if (effectiveForma !== 'Crédito') {
+    const resolvedAcc = resolveBankAccount(safeAccounts, {
+      accountId: draft.accountId,
+      accountNome: draft.accountNome,
+      rawText,
+    });
     return {
       ...draft,
       formaPagamento: effectiveForma,
       cartaoId: undefined,
       cartaoNome: undefined,
+      accountId: resolvedAcc?.id,
+      accountNome: resolvedAcc?.nome,
       competencia: calculateCompetenciaForLancamento({
         dataCompra: draft.dataCompra,
         formaPagamento: effectiveForma,
@@ -446,17 +649,21 @@ export function applyCardBillingToDraft(
     };
   }
 
-  const card = matchedExplicitCard || resolveCreditCard(safeCards, {
-    cartaoId: draft.cartaoId,
-    cartaoNome: draft.cartaoNome,
-    rawText,
-  });
+  const card =
+    matchedExplicitCard ||
+    resolveCreditCard(safeCards, {
+      cartaoId: draft.cartaoId,
+      cartaoNome: draft.cartaoNome,
+      rawText,
+    });
 
   return {
     ...draft,
     formaPagamento: 'Crédito',
     cartaoId: card?.id,
     cartaoNome: card?.nome,
+    accountId: undefined,
+    accountNome: undefined,
     competencia: calculateCompetenciaForLancamento({
       dataCompra: draft.dataCompra,
       formaPagamento: 'Crédito',
@@ -1269,20 +1476,27 @@ export function buildInstallmentStartMap(
 }
 
 /**
- * Returns the effective YYYY-MM grouping period for an entry based on the active view mode:
- * - 'consumo':
- *   - One-off entries (1x, Pix, Débito, Dinheiro, Receitas): purchase month (`dataCompra`).
- *   - Installments (`totalParcelas > 1`): purchase month + `(parcelaAtual - parcelaInicial)` months
- *     (defaulting `parcelaInicial` to 1, or inferred per group for existing Firestore records).
- * - 'caixa': preserves billing competence (credit card entries appear in their invoice due month).
+ * Computes the effective invoice due month (competência / Caixa) for an entry.
+ * For credit card expenses, whenever a matching card is configured and `dataCompra`
+ * is a valid YYYY-MM-DD date, dynamically recalculates from `dataCompra` + card billing
+ * rules + installment offset (`parcelaAtual - (parcelaInicial ?? 1)`) so out-of-sync
+ * legacy records self-heal automatically.
  */
-export function getLancamentoPeriodMonth(
+export function getEffectiveCreditCardInvoiceCompetencia(
   item: Pick<Lancamento, 'dataCompra' | 'competencia'> &
     Partial<
-      Pick<Lancamento, 'parcelaAtual' | 'totalParcelas' | 'parcelaInicial' | 'grupoParcelamentoId'>
+      Pick<
+        Lancamento,
+        | 'tipo'
+        | 'formaPagamento'
+        | 'cartaoId'
+        | 'cartaoNome'
+        | 'parcelaAtual'
+        | 'parcelaInicial'
+        | 'totalParcelas'
+      >
     >,
-  viewMode: ViewMode = 'caixa',
-  installmentStartMap?: ReadonlyMap<string, number>
+  creditCards: CreditCardConfig[] = []
 ): string {
   const purchaseMonth = /^\d{4}-\d{2}-\d{2}$/.test(item.dataCompra || '')
     ? item.dataCompra.slice(0, 7)
@@ -1291,51 +1505,193 @@ export function getLancamentoPeriodMonth(
     ? item.competencia
     : '';
 
-  if (viewMode === 'caixa') {
+  const isCreditExpense = item.tipo !== 'receita' && item.formaPagamento === 'Crédito';
+  if (!isCreditExpense) {
     return billingMonth || purchaseMonth;
   }
 
-  if (!purchaseMonth) {
-    return billingMonth;
+  const card = resolveCreditCard(creditCards, {
+    cartaoId: item.cartaoId,
+    cartaoNome: item.cartaoNome,
+  });
+
+  if (card && /^\d{4}-\d{2}-\d{2}$/.test(item.dataCompra || '')) {
+    const baseDue = calculateCreditCardCompetencia(item.dataCompra, card);
+    const totalParcelas = Math.max(1, Number(item.totalParcelas) || 1);
+    const parcelaAtual = Math.max(1, Number(item.parcelaAtual) || 1);
+    const startParcela =
+      typeof item.parcelaInicial === 'number' &&
+      Number.isFinite(item.parcelaInicial) &&
+      item.parcelaInicial >= 1
+        ? Math.floor(item.parcelaInicial)
+        : 1;
+    const installmentOffset =
+      totalParcelas > 1 ? Math.max(0, parcelaAtual - startParcela) : 0;
+    return addMonthsToCompetencia(baseDue, installmentOffset);
   }
 
-  const totalParcelas = Math.max(1, Math.floor(Number(item.totalParcelas) || 1));
-  if (totalParcelas <= 1) {
+  return billingMonth || purchaseMonth;
+}
+
+/**
+ * Returns the effective YYYY-MM grouping period for an entry based on the active view mode:
+ * - 'caixa': credit card entries appear in their invoice due month.
+ * - 'consumo' (default monthly panorama):
+ *   - Non-credit entries (Pix, Débito, Dinheiro, Boleto/Transferência, Receitas): transaction month (`dataCompra`).
+ *   - Credit card expenses (1x and installments): invoice closing month derived dynamically from
+ *     the effective invoice due competence (`dueMonth - 1` when `diaVencimento < diaFechamento`,
+ *     else `dueMonth`), with a safety lock ensuring single credit purchases (1x) never appear
+ *     earlier than the purchase month.
+ */
+export function getLancamentoPeriodMonth(
+  item: Pick<Lancamento, 'dataCompra' | 'competencia'> &
+    Partial<
+      Pick<
+        Lancamento,
+        | 'tipo'
+        | 'formaPagamento'
+        | 'cartaoId'
+        | 'cartaoNome'
+        | 'parcelaAtual'
+        | 'parcelaInicial'
+        | 'totalParcelas'
+      >
+    >,
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
+): string {
+  const purchaseMonth = /^\d{4}-\d{2}-\d{2}$/.test(item.dataCompra || '')
+    ? item.dataCompra.slice(0, 7)
+    : '';
+  const billingMonth = /^\d{4}-\d{2}$/.test(item.competencia || '')
+    ? item.competencia
+    : '';
+
+  const isCreditExpense = item.tipo !== 'receita' && item.formaPagamento === 'Crédito';
+
+  if (viewMode === 'caixa') {
+    if (isCreditExpense) {
+      return getEffectiveCreditCardInvoiceCompetencia(item, creditCards) || purchaseMonth;
+    }
+    return billingMonth || purchaseMonth;
+  }
+
+  if (!isCreditExpense) {
+    return purchaseMonth || billingMonth;
+  }
+
+  const effectiveDueMonth = getEffectiveCreditCardInvoiceCompetencia(item, creditCards);
+  if (!effectiveDueMonth) {
     return purchaseMonth;
   }
 
-  const parcelaAtual = Math.max(1, Math.floor(Number(item.parcelaAtual) || 1));
-  const explicitStart =
-    typeof item.parcelaInicial === 'number' &&
-    Number.isFinite(item.parcelaInicial) &&
-    item.parcelaInicial >= 1
-      ? Math.floor(item.parcelaInicial)
-      : undefined;
-  const inferredStart =
-    explicitStart ??
-    (item.grupoParcelamentoId ? installmentStartMap?.get(item.grupoParcelamentoId) : undefined) ??
-    1;
-  const parcelaInicial = Math.max(1, Math.min(parcelaAtual, inferredStart));
-  const monthOffset = Math.max(0, parcelaAtual - parcelaInicial);
+  const card = resolveCreditCard(creditCards, {
+    cartaoId: item.cartaoId,
+    cartaoNome: item.cartaoNome,
+  });
+  const { shiftsToNextMonth } = getReconciliationInvoiceCompetencia(effectiveDueMonth, card);
 
-  return monthOffset === 0 ? purchaseMonth : addMonthsToCompetencia(purchaseMonth, monthOffset);
+  let closingMonth = shiftsToNextMonth
+    ? addMonthsToCompetencia(effectiveDueMonth, -1)
+    : effectiveDueMonth;
+
+  // Safety lock: a single credit purchase (1x) must NEVER display earlier than its purchase month
+  if ((Number(item.totalParcelas) || 1) <= 1 && purchaseMonth && closingMonth < purchaseMonth) {
+    closingMonth = purchaseMonth;
+  }
+
+  return closingMonth;
+}
+
+export interface PendingCreditCardCompetenciaUpdate {
+  id: string;
+  competencia: string;
+  cartaoNome?: string;
+}
+
+/**
+ * Recalculates invoice due competence (`competencia`) for all pending (`conciliado === 'pendente'`)
+ * credit card entries after credit cards are added, edited, or reconfigured in Settings.
+ */
+export function recalculatePendingCreditLancamentosForCards(
+  lancamentos: ReadonlyArray<Lancamento>,
+  prevCards: CreditCardConfig[],
+  nextCards: CreditCardConfig[]
+): PendingCreditCardCompetenciaUpdate[] {
+  if (!nextCards || nextCards.length === 0) return [];
+  const updates: PendingCreditCardCompetenciaUpdate[] = [];
+
+  for (const item of lancamentos) {
+    if (item.tipo === 'receita' || item.formaPagamento !== 'Crédito') continue;
+    if (item.conciliado !== 'pendente') continue;
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(item.dataCompra || '')) continue;
+
+    // Resolve card in updated config: first by ID, then by previous/next name, then default fallback
+    let targetCard: CreditCardConfig | null = null;
+    if (item.cartaoId) {
+      targetCard = nextCards.find((c) => c.id === item.cartaoId) || null;
+    }
+    if (!targetCard && item.cartaoNome) {
+      const prevMatch = prevCards.find(
+        (c) => normalizeSearchToken(c.nome) === normalizeSearchToken(item.cartaoNome || '')
+      );
+      if (prevMatch) {
+        targetCard = nextCards.find((c) => c.id === prevMatch.id) || null;
+      }
+      if (!targetCard) {
+        targetCard = resolveCreditCard(nextCards, { cartaoNome: item.cartaoNome });
+      }
+    }
+    if (!targetCard) {
+      targetCard = getDefaultCreditCard(nextCards);
+    }
+    if (!targetCard) continue;
+
+    const baseDue = calculateCreditCardCompetencia(item.dataCompra, targetCard);
+    const totalParcelas = Math.max(1, Number(item.totalParcelas) || 1);
+    const parcelaAtual = Math.max(1, Number(item.parcelaAtual) || 1);
+    const startParcela =
+      typeof item.parcelaInicial === 'number' &&
+      Number.isFinite(item.parcelaInicial) &&
+      item.parcelaInicial >= 1
+        ? Math.floor(item.parcelaInicial)
+        : 1;
+    const installmentOffset =
+      totalParcelas > 1 ? Math.max(0, parcelaAtual - startParcela) : 0;
+    const nextCompetencia = addMonthsToCompetencia(baseDue, installmentOffset);
+
+    const renamed =
+      item.cartaoId === targetCard.id &&
+      item.cartaoNome !== targetCard.nome &&
+      Boolean(targetCard.nome);
+
+    if (nextCompetencia !== item.competencia || renamed) {
+      updates.push({
+        id: item.id,
+        competencia: nextCompetencia,
+        ...(renamed ? { cartaoNome: targetCard.nome } : {}),
+      });
+    }
+  }
+
+  return updates;
 }
 
 export function computeDashboardMetrics(
   lancamentos: Lancamento[],
   competencia: string,
   selectedCategory: string | null = null,
-  viewMode: ViewMode = 'caixa'
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
 ): DashboardMetrics {
-  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const rawMonthItems = lancamentos.filter(
-    (l) => getLancamentoPeriodMonth(l, viewMode, startMap) === competencia
+    (l) => getLancamentoPeriodMonth(l, viewMode, creditCards) === competencia
   );
   const monthItems = rawMonthItems.filter((l) => isLancamentoIncludedInTotals(l, viewMode));
   const prevComp = addMonthsToCompetencia(competencia, -1);
   const prevItems = lancamentos.filter(
     (l) =>
-      getLancamentoPeriodMonth(l, viewMode, startMap) === prevComp &&
+      getLancamentoPeriodMonth(l, viewMode, creditCards) === prevComp &&
       isLancamentoIncludedInTotals(l, viewMode)
   );
 
@@ -1499,7 +1855,7 @@ export function computeDashboardMetrics(
     const targetComp = addMonthsToCompetencia(competencia, offset);
     const committed = lancamentos.filter(
       (l) =>
-        getLancamentoPeriodMonth(l, viewMode, startMap) === targetComp &&
+        getLancamentoPeriodMonth(l, viewMode, creditCards) === targetComp &&
         isLancamentoIncludedInTotals(l, viewMode) &&
         l.tipo !== 'receita' &&
         l.totalParcelas > 1
@@ -1583,12 +1939,12 @@ function normalizePaymentBucket(forma: FormaPagamento | string): PaymentMethodBu
 export function computePaymentMethodBreakdown(
   lancamentos: Lancamento[],
   competencia: string,
-  viewMode: ViewMode = 'caixa'
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
 ): PaymentMethodSummary[] {
-  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const monthDespesas = lancamentos.filter(
     (l) =>
-      getLancamentoPeriodMonth(l, viewMode, startMap) === competencia &&
+      getLancamentoPeriodMonth(l, viewMode, creditCards) === competencia &&
       isLancamentoIncludedInTotals(l, viewMode) &&
       l.tipo !== 'receita'
   );
@@ -1640,9 +1996,9 @@ function extractClampedDay(isoDate: string, maxDay: number): number {
 export function computeDailySpendingPace(
   lancamentos: Lancamento[],
   competencia: string,
-  viewMode: ViewMode = 'caixa'
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
 ): DailySpendingPaceResult {
-  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const prevComp = addMonthsToCompetencia(competencia, -1);
   const daysInCurrent = getDaysInCompetencia(competencia);
   const daysInPrev = getDaysInCompetencia(prevComp);
@@ -1653,7 +2009,7 @@ export function computeDailySpendingPace(
   for (const item of lancamentos) {
     if (item.tipo === 'receita') continue;
     if (!isLancamentoIncludedInTotals(item, viewMode)) continue;
-    const periodMonth = getLancamentoPeriodMonth(item, viewMode, startMap);
+    const periodMonth = getLancamentoPeriodMonth(item, viewMode, creditCards);
     if (periodMonth === competencia) {
       const day = extractClampedDay(item.dataCompra, daysInCurrent);
       currentDaily[day] = roundCents(currentDaily[day] + item.valor);
@@ -1692,12 +2048,12 @@ export function computeDailySpendingPace(
 
 export function getAvailableCompetencias(
   lancamentos: Lancamento[],
-  viewMode: ViewMode = 'caixa'
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
 ): string[] {
-  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const set = new Set<string>();
   for (const item of lancamentos) {
-    const period = getLancamentoPeriodMonth(item, viewMode, startMap);
+    const period = getLancamentoPeriodMonth(item, viewMode, creditCards);
     if (/^\d{4}-\d{2}$/.test(period)) {
       set.add(period);
     }
@@ -1719,9 +2075,9 @@ export interface MonthlyEvolutionPoint {
 export function computeMonthlyEvolution(
   lancamentos: Lancamento[],
   selectedCompetencias: string[],
-  viewMode: ViewMode = 'caixa'
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
 ): MonthlyEvolutionPoint[] {
-  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const uniqueSorted = Array.from(
     new Set(selectedCompetencias.filter((c) => /^\d{4}-\d{2}$/.test(c)))
   ).sort((a, b) => a.localeCompare(b));
@@ -1734,7 +2090,7 @@ export function computeMonthlyEvolution(
 
     for (const item of lancamentos) {
       if (!isLancamentoIncludedInTotals(item, viewMode)) continue;
-      if (getLancamentoPeriodMonth(item, viewMode, startMap) !== comp) continue;
+      if (getLancamentoPeriodMonth(item, viewMode, creditCards) !== comp) continue;
       if (item.tipo === 'receita') {
         recebido = roundCents(recebido + item.valor);
         receitasCount += 1;
@@ -1771,9 +2127,9 @@ export function computeCategoryVariation(
   lancamentos: Lancamento[],
   currentComp: string,
   referenceComp: string,
-  viewMode: ViewMode = 'caixa'
+  viewMode: ViewMode = 'caixa',
+  creditCards: CreditCardConfig[] = []
 ): CategoryVariationItem[] {
-  const startMap = viewMode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
   const currentMap = new Map<string, number>();
   const refMap = new Map<string, number>();
 
@@ -1781,7 +2137,7 @@ export function computeCategoryVariation(
     if (item.tipo === 'receita') continue;
     if (!isLancamentoIncludedInTotals(item, viewMode)) continue;
     const cat = item.categoria || 'Outros';
-    const period = getLancamentoPeriodMonth(item, viewMode, startMap);
+    const period = getLancamentoPeriodMonth(item, viewMode, creditCards);
     if (period === currentComp) {
       currentMap.set(cat, roundCents((currentMap.get(cat) || 0) + item.valor));
     } else if (period === referenceComp) {
@@ -1827,9 +2183,43 @@ export function computeCategoryVariation(
     .sort((a, b) => Math.max(b.valorAtual, b.valorReferencia) - Math.max(a.valorAtual, a.valorReferencia));
 }
 
+export function filterLancamentosByOrigin(
+  lancamentos: Lancamento[],
+  originFilter: OriginFilterValue | undefined,
+  creditCards: CreditCardConfig[] = [],
+  bankAccounts: BankAccountConfig[] = []
+): Lancamento[] {
+  if (!originFilter || originFilter === 'todas') {
+    return lancamentos;
+  }
+
+  if (originFilter.startsWith('account:')) {
+    const accountId = originFilter.slice('account:'.length);
+    const targetAccount = bankAccounts.find((a) => a.id === accountId);
+    if (!targetAccount) return [];
+    return lancamentos.filter((item) =>
+      isBankAccountReconciliationItem(item, targetAccount, bankAccounts)
+    );
+  }
+
+  if (originFilter.startsWith('card:')) {
+    const cardId = originFilter.slice('card:'.length);
+    const targetCard = creditCards.find((c) => c.id === cardId);
+    if (!targetCard) return [];
+    return lancamentos.filter((item) =>
+      isCreditCardReconciliationItem(item, targetCard, creditCards)
+    );
+  }
+
+  return lancamentos;
+}
+
 export interface LancamentoFilterOptions {
   competencia?: string | 'todos';
   viewMode?: ViewMode;
+  creditCards?: CreditCardConfig[];
+  bankAccounts?: BankAccountConfig[];
+  originFilter?: OriginFilterValue;
   tipo?: TipoLancamento | 'todos';
   search?: string;
   status?: ConciliacaoStatus | 'todos';
@@ -1844,14 +2234,20 @@ export function filterLancamentos(
 ): Lancamento[] {
   const q = (filters.search || '').trim().toLowerCase();
   const mode: ViewMode = filters.viewMode ?? 'caixa';
-  const startMap = mode === 'consumo' ? buildInstallmentStartMap(lancamentos) : undefined;
+  const cards = filters.creditCards ?? [];
+  const accounts = filters.bankAccounts ?? [];
 
-  return lancamentos
+  const originScoped =
+    filters.originFilter && filters.originFilter !== 'todas'
+      ? filterLancamentosByOrigin(lancamentos, filters.originFilter, cards, accounts)
+      : lancamentos;
+
+  return originScoped
     .filter((item) => {
       if (
         filters.competencia &&
         filters.competencia !== 'todos' &&
-        getLancamentoPeriodMonth(item, mode, startMap) !== filters.competencia
+        getLancamentoPeriodMonth(item, mode, cards) !== filters.competencia
       ) {
         return false;
       }
@@ -1879,6 +2275,7 @@ export function filterLancamentos(
           item.subcategoria,
           item.formaPagamento,
           item.cartaoNome || '',
+          item.accountNome || '',
           item.descricaoExtrato || '',
           item.observacao || '',
           item.tipo === 'receita' ? 'recebimento entrada receita' : 'despesa custo saida',
@@ -1902,6 +2299,11 @@ export interface ReconciliationInvoiceMapping {
   shiftsToNextMonth: boolean;
 }
 
+export interface PendingAccountOriginSummary {
+  account: BankAccountConfig;
+  count: number;
+}
+
 export interface PendingCardOriginSummary {
   card: CreditCardConfig;
   count: number;
@@ -1911,6 +2313,7 @@ export interface PendingCardOriginSummary {
 
 export interface PendingReconciliationOriginSummary {
   contaCount: number;
+  accounts: PendingAccountOriginSummary[];
   cards: PendingCardOriginSummary[];
   unassignedCreditCount: number;
   totalPending: number;
@@ -1997,7 +2400,7 @@ export function isCreditCardReconciliationItem(
 
 /**
  * Filters pending lancamentos for reconciliation scoped strictly to the selected target:
- * - 'conta': non-credit expenses + all receitas in `referenceCompetencia`.
+ * - 'conta': non-credit expenses + all receitas in `referenceCompetencia` (scoped to `accountId` when `bankAccounts` is provided).
  * - 'cartao': credit expenses of the selected card whose Caixa invoice competence matches
  *   the card's automatically mapped invoice month for `referenceCompetencia`.
  */
@@ -2008,14 +2411,30 @@ export function filterPendingForReconciliation(
     docType: ReconciliationDocType;
     cardId?: string;
     creditCards: CreditCardConfig[];
+    accountId?: string;
+    bankAccounts?: BankAccountConfig[];
   }
 ): Lancamento[] {
   if (options.docType === 'conta') {
-    return lancamentos.filter(
+    const accountItems = lancamentos.filter(
       (l) =>
         l.competencia === referenceCompetencia &&
         l.conciliado === 'pendente' &&
         isAccountReconciliationItem(l)
+    );
+
+    const accounts = options.bankAccounts ?? [];
+    if (accounts.length === 0) {
+      return accountItems;
+    }
+
+    const targetAccount =
+      (options.accountId && accounts.find((a) => a.id === options.accountId)) ||
+      getDefaultBankAccount(accounts);
+    if (!targetAccount) return accountItems;
+
+    return accountItems.filter((l) =>
+      isBankAccountReconciliationItem(l, targetAccount, accounts)
     );
   }
 
@@ -2040,7 +2459,7 @@ export function filterPendingForReconciliation(
 
   return lancamentos.filter(
     (l) =>
-      l.competencia === competenciaFatura &&
+      getEffectiveCreditCardInvoiceCompetencia(l, options.creditCards) === competenciaFatura &&
       l.conciliado === 'pendente' &&
       isCreditCardReconciliationItem(l, targetCard, options.creditCards)
   );
@@ -2048,21 +2467,30 @@ export function filterPendingForReconciliation(
 
 /**
  * Computes pending counts for closing `referenceCompetencia` separated by origin:
- * - Conta: pending account items in `referenceCompetencia`.
+ * - Each registered Bank Account (and aggregate `contaCount`).
  * - Each registered Credit Card: pending credit items in that card's automatically mapped
  *   invoice competence (same month or next month when diaVencimento < diaFechamento).
  */
 export function computePendingReconciliationSummary(
   lancamentos: Lancamento[],
   referenceCompetencia: string,
-  creditCards: CreditCardConfig[]
+  creditCards: CreditCardConfig[],
+  bankAccounts: BankAccountConfig[] = []
 ): PendingReconciliationOriginSummary {
-  const contaCount = lancamentos.filter(
+  const pendingAccountItems = lancamentos.filter(
     (l) =>
       l.competencia === referenceCompetencia &&
       l.conciliado === 'pendente' &&
       isAccountReconciliationItem(l)
-  ).length;
+  );
+  const contaCount = pendingAccountItems.length;
+
+  const accounts: PendingAccountOriginSummary[] = bankAccounts.map((account) => ({
+    account,
+    count: pendingAccountItems.filter((l) =>
+      isBankAccountReconciliationItem(l, account, bankAccounts)
+    ).length,
+  }));
 
   const cards: PendingCardOriginSummary[] = creditCards.map((card) => {
     const { competenciaFatura, shiftsToNextMonth } = getReconciliationInvoiceCompetencia(
@@ -2071,7 +2499,7 @@ export function computePendingReconciliationSummary(
     );
     const count = lancamentos.filter(
       (l) =>
-        l.competencia === competenciaFatura &&
+        getEffectiveCreditCardInvoiceCompetencia(l, creditCards) === competenciaFatura &&
         l.conciliado === 'pendente' &&
         isCreditCardReconciliationItem(l, card, creditCards)
     ).length;
@@ -2102,10 +2530,119 @@ export function computePendingReconciliationSummary(
 
   return {
     contaCount,
+    accounts,
     cards,
     unassignedCreditCount,
     totalPending,
   };
+}
+
+export interface CrossAccountCandidate {
+  statementLineId: string;
+  lancamento: Lancamento;
+  previousAccount: BankAccountConfig | null;
+  valorAnterior: number;
+  valorExtrato: number;
+  ajusteCentavos: boolean;
+  diferencaCentavos: number;
+  confianca: 'alta' | 'media';
+  motivo: string;
+}
+
+/**
+ * Scans pending sight/income entries in OTHER registered bank accounts when a
+ * statement line could not be matched in the currently selected account,
+ * enabling a 1-click "Conciliar e mover para {selectedAccount}" correction.
+ */
+export function findCrossAccountMatchesForOnlyInStatement(
+  onlyInStatement: StatementOnlyItem[],
+  allLancamentos: Lancamento[],
+  selectedAccount: BankAccountConfig | null | undefined,
+  bankAccounts: BankAccountConfig[],
+  excludeLancamentoIds: Set<string> = new Set()
+): Record<string, CrossAccountCandidate> {
+  if (!selectedAccount || !bankAccounts || bankAccounts.length <= 1) {
+    return {};
+  }
+
+  const otherAccountPending = allLancamentos.filter((l) => {
+    if (l.conciliado !== 'pendente') return false;
+    if (excludeLancamentoIds.has(l.id)) return false;
+    if (!isAccountReconciliationItem(l)) return false;
+    const effective = getEffectiveBankAccountForLancamento(l, bankAccounts);
+    return Boolean(effective && effective.id !== selectedAccount.id);
+  });
+
+  if (otherAccountPending.length === 0) return {};
+
+  const matches: Record<string, CrossAccountCandidate> = {};
+  const usedLancIds = new Set<string>();
+
+  for (const onlyItem of onlyInStatement) {
+    const stmtTipo: TipoLancamento = onlyItem.tipo === 'receita' ? 'receita' : 'despesa';
+    const stmtVal = roundCents(onlyItem.valor);
+
+    let best: {
+      pending: Lancamento;
+      score: number;
+      absDiffCents: number;
+      descCompatible: boolean;
+    } | null = null;
+
+    for (const pending of otherAccountPending) {
+      if (usedLancIds.has(pending.id)) continue;
+      const pendingTipo: TipoLancamento = pending.tipo === 'receita' ? 'receita' : 'despesa';
+      if (pendingTipo !== stmtTipo) continue;
+      if (!isWithinCentsTolerance(pending.valor, stmtVal, RECONCILIATION_CENTS_TOLERANCE)) {
+        continue;
+      }
+      if (!dateOrCompetenciaCompatible(pending, onlyItem.dataCompra, onlyItem.competencia)) {
+        continue;
+      }
+
+      const descCompatible = descriptionsAreCompatible(
+        pending.estabelecimento,
+        pending.detalhe,
+        onlyItem.descricaoExtrato
+      );
+      const absDiffCents = Math.abs(getCentsDifference(pending.valor, stmtVal));
+      const dateDist = isoDateDistanceDays(pending.dataCompra, onlyItem.dataCompra) ?? 15;
+
+      if (!descCompatible && !(absDiffCents === 0 && dateDist <= 2)) {
+        continue;
+      }
+
+      const score = (descCompatible ? 1000 : 200) - absDiffCents * 10 - dateDist;
+      if (!best || score > best.score) {
+        best = { pending, score, absDiffCents, descCompatible };
+      }
+    }
+
+    if (best) {
+      usedLancIds.add(best.pending.id);
+      const diffCents = getCentsDifference(best.pending.valor, stmtVal);
+      const ajusteCentavos = hasCentsRoundingDifference(
+        best.pending.valor,
+        stmtVal,
+        RECONCILIATION_CENTS_TOLERANCE
+      );
+      const previousAccount = getEffectiveBankAccountForLancamento(best.pending, bankAccounts);
+      const prevLabel = previousAccount?.nome || 'outra conta';
+      matches[onlyItem.statementLineId] = {
+        statementLineId: onlyItem.statementLineId,
+        lancamento: best.pending,
+        previousAccount,
+        valorAnterior: roundCents(best.pending.valor),
+        valorExtrato: stmtVal,
+        ajusteCentavos,
+        diferencaCentavos: diffCents,
+        confianca: best.descCompatible && !ajusteCentavos ? 'alta' : 'media',
+        motivo: `Encontrado na conta ${prevLabel} com valor e data compatíveis`,
+      };
+    }
+  }
+
+  return matches;
 }
 
 /**
@@ -2114,12 +2651,21 @@ export function computePendingReconciliationSummary(
 export function buildBankDisputeMessage(
   item: Pick<
     Lancamento,
-    'dataCompra' | 'valor' | 'descricaoExtrato' | 'estabelecimento' | 'formaPagamento' | 'cartaoNome' | 'observacao'
+    | 'dataCompra'
+    | 'valor'
+    | 'descricaoExtrato'
+    | 'estabelecimento'
+    | 'formaPagamento'
+    | 'cartaoNome'
+    | 'accountNome'
+    | 'observacao'
   >
 ): string {
   const origem =
     item.formaPagamento === 'Crédito' && item.cartaoNome
       ? `cartão ${item.cartaoNome}`
+      : item.accountNome
+      ? `${item.formaPagamento} · ${item.accountNome}`
       : item.formaPagamento;
   const descricao = item.descricaoExtrato || item.estabelecimento;
   const parts = [
@@ -2131,4 +2677,349 @@ export function buildBankDisputeMessage(
   }
   return parts.join(' ');
 }
+
+export function getInvoicePaymentDocId(cardId: string, competencia: string): string {
+  return `${cardId}_${competencia}`;
+}
+
+export function suggestInvoiceCompetenciaFromDate(
+  isoDate: string,
+  fallbackCompetencia = getCurrentCompetencia()
+): string {
+  if (typeof isoDate === 'string' && /^\d{4}-\d{2}/.test(isoDate)) {
+    return isoDate.slice(0, 7);
+  }
+  return fallbackCompetencia;
+}
+
+const GENERIC_CARD_TIER_TOKENS = new Set([
+  'cartao',
+  'credito',
+  'black',
+  'platinum',
+  'gold',
+  'infinite',
+  'signature',
+  'ultravioleta',
+  'nanquim',
+  'visa',
+  'mastercard',
+  'master',
+  'elo',
+  'amex',
+  'de',
+  'do',
+  'da',
+]);
+
+const CARD_PAYMENT_PHRASE_REGEX =
+  /\b(fatura|pgto\s*cartao|pagamento\s*cartao|pagto\s*cartao|pag\s*cartao|pgto\s*fatura|pagamento\s*fatura|pagto\s*fatura|cartao\s*credito|cartao\s*de\s*credito|boleto\s*cartao|deb\s*aut\s*cartao)\b/i;
+
+export interface CardPaymentSuggestion {
+  isSuggested: boolean;
+  suggestedCardId: string | null;
+}
+
+/**
+ * Detects whether a bank checking-account statement description looks like a
+ * credit card invoice payment (e.g., FATURA, PGTO CARTAO, PAGAMENTO CARTAO,
+ * or contains a registered card name such as C6, XP, Nubank, Itaú).
+ */
+export function detectCardPaymentSuggestion(
+  descricaoExtrato: string,
+  creditCards: CreditCardConfig[] = []
+): CardPaymentSuggestion {
+  const normalized = normalizeSearchToken(descricaoExtrato || '');
+  const descTokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  const descTokenSet = new Set(descTokens);
+  const compactDesc = descTokens.join('');
+
+  const hasPhraseKeyword = CARD_PAYMENT_PHRASE_REGEX.test(normalized);
+  const hasCartaoAndPayment =
+    descTokenSet.has('cartao') &&
+    (descTokenSet.has('pgto') ||
+      descTokenSet.has('pag') ||
+      descTokenSet.has('pagto') ||
+      descTokenSet.has('pagamento') ||
+      descTokenSet.has('deb') ||
+      descTokenSet.has('debito') ||
+      descTokenSet.has('liq') ||
+      descTokenSet.has('quitacao'));
+
+  let bestCard: { card: CreditCardConfig; score: number } | null = null;
+
+  for (const card of creditCards) {
+    const cardNorm = normalizeSearchToken(card.nome);
+    const allCardTokens = cardNorm.split(/[^a-z0-9]+/).filter(Boolean);
+    const brandTokens = allCardTokens.filter((t) => !GENERIC_CARD_TIER_TOKENS.has(t));
+    const tokensToCheck = brandTokens.length > 0 ? brandTokens : allCardTokens;
+    const compactCard = allCardTokens.join('');
+
+    let score = 0;
+    if (compactCard.length >= 4 && compactDesc.includes(compactCard)) {
+      score = 100 + compactCard.length;
+    } else {
+      let matchedCount = 0;
+      for (const tok of tokensToCheck) {
+        if (tok.length >= 2 && descTokenSet.has(tok)) {
+          matchedCount += 1;
+        }
+      }
+      if (matchedCount > 0) {
+        score = matchedCount * 20 + compactCard.length;
+      }
+    }
+
+    if (score > 0 && (!bestCard || score > bestCard.score)) {
+      bestCard = { card, score };
+    }
+  }
+
+  const isSuggested = hasPhraseKeyword || hasCartaoAndPayment || bestCard !== null;
+  const fallbackCard = getDefaultCreditCard(creditCards) || creditCards[0] || null;
+  const suggestedCardId = bestCard ? bestCard.card.id : fallbackCard?.id || null;
+
+  return {
+    isSuggested,
+    suggestedCardId,
+  };
+}
+
+/**
+ * Merges a new invoice payment onto an existing InvoicePaymentRecord (supporting
+ * cumulative partial payments on the same card + invoice due month without
+ * duplicating any expense lancamentos).
+ */
+export function mergeInvoicePaymentRecord(
+  existing: InvoicePaymentRecord | null | undefined,
+  params: {
+    card: Pick<CreditCardConfig, 'id' | 'nome'>;
+    competencia: string;
+    valor: number;
+    dataPagamento: string;
+    descricaoExtrato: string;
+    paymentId?: string;
+    registradoEm?: string;
+  }
+): InvoicePaymentRecord {
+  const nowIso = params.registradoEm || new Date().toISOString();
+  const cleanValor = Math.abs(roundCents(Number(params.valor) || 0));
+  const newEntry: InvoicePaymentEntry = {
+    id:
+      params.paymentId ||
+      `pay_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+    valor: cleanValor,
+    dataPagamento: params.dataPagamento,
+    descricaoExtrato: params.descricaoExtrato.trim(),
+    registradoEm: nowIso,
+  };
+
+  let prevEntries: InvoicePaymentEntry[] = [];
+  if (existing) {
+    if (Array.isArray(existing.pagamentos) && existing.pagamentos.length > 0) {
+      prevEntries = existing.pagamentos;
+    } else if (existing.valorPago > 0) {
+      prevEntries = [
+        {
+          id: 'pay_legacy_1',
+          valor: roundCents(existing.valorPago),
+          dataPagamento: existing.dataPagamento || params.dataPagamento,
+          descricaoExtrato: existing.descricaoExtrato || 'Pagamento registrado',
+          registradoEm: existing.updatedAt || nowIso,
+        },
+      ];
+    }
+  }
+
+  const pagamentos = [...prevEntries, newEntry];
+  const valorPago = roundCents(pagamentos.reduce((sum, p) => sum + p.valor, 0));
+
+  const latestDate =
+    existing?.dataPagamento && existing.dataPagamento > params.dataPagamento
+      ? existing.dataPagamento
+      : params.dataPagamento;
+
+  return {
+    id: getInvoicePaymentDocId(params.card.id, params.competencia),
+    cardId: params.card.id,
+    cardNome: params.card.nome,
+    competencia: params.competencia,
+    valorPago,
+    dataPagamento: latestDate,
+    descricaoExtrato: params.descricaoExtrato.trim(),
+    pagamentos,
+    updatedAt: nowIso,
+  };
+}
+
+/**
+ * Removes a single partial payment entry from an InvoicePaymentRecord.
+ * Returns null when no payments remain so the record can be deleted cleanly.
+ */
+export function removeInvoicePaymentEntry(
+  existing: InvoicePaymentRecord,
+  entryId: string
+): InvoicePaymentRecord | null {
+  const remaining = (existing.pagamentos || []).filter((p) => p.id !== entryId);
+  if (remaining.length === 0) return null;
+  const valorPago = roundCents(remaining.reduce((sum, p) => sum + p.valor, 0));
+  if (valorPago <= 0) return null;
+  const latest = remaining.reduce((acc, cur) =>
+    cur.dataPagamento >= acc.dataPagamento ? cur : acc
+  );
+  return {
+    ...existing,
+    valorPago,
+    dataPagamento: latest.dataPagamento,
+    descricaoExtrato: latest.descricaoExtrato,
+    pagamentos: remaining,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export function computeCardInvoiceSummary(params: {
+  lancamentos: Lancamento[];
+  card: CreditCardConfig;
+  allCards: CreditCardConfig[];
+  competencia: string;
+  invoicePayments: InvoicePaymentRecord[];
+}): InvoiceCardSummary {
+  const { lancamentos, card, allCards, competencia, invoicePayments } = params;
+
+  let totalFatura = 0;
+  let lancamentosCount = 0;
+
+  for (const item of lancamentos) {
+    if (getEffectiveCreditCardInvoiceCompetencia(item, allCards) !== competencia) continue;
+    if (!isLancamentoIncludedInTotals(item, 'caixa')) continue;
+    if (!isCreditCardReconciliationItem(item, card, allCards)) continue;
+    totalFatura = roundCents(totalFatura + item.valor);
+    lancamentosCount += 1;
+  }
+
+  const docId = getInvoicePaymentDocId(card.id, competencia);
+  const paymentRecord =
+    invoicePayments.find(
+      (p) => p.id === docId || (p.cardId === card.id && p.competencia === competencia)
+    ) || null;
+
+  const valorPago = roundCents(paymentRecord?.valorPago || 0);
+
+  let status: InvoiceStatus = 'em_aberto';
+  let restante = totalFatura;
+
+  if (valorPago > 0) {
+    if (totalFatura <= 0 || valorPago >= totalFatura - RECONCILIATION_CENTS_TOLERANCE) {
+      status = 'paga';
+      restante = 0;
+    } else {
+      status = 'parcial';
+      restante = Math.max(0, roundCents(totalFatura - valorPago));
+    }
+  }
+
+  return {
+    card,
+    competencia,
+    totalFatura,
+    valorPago,
+    restante,
+    status,
+    lancamentosCount,
+    paymentRecord,
+  };
+}
+
+export function computeMonthInvoicesSummary(
+  lancamentos: Lancamento[],
+  creditCards: CreditCardConfig[],
+  competencia: string,
+  invoicePayments: InvoicePaymentRecord[]
+): InvoiceCardSummary[] {
+  return creditCards.map((card) =>
+    computeCardInvoiceSummary({
+      lancamentos,
+      card,
+      allCards: creditCards,
+      competencia,
+      invoicePayments,
+    })
+  );
+}
+
+const INTERNAL_TRANSFER_PHRASE_REGEX =
+  /\b(mesma\s*titularidade|transf(?:erencia)?\s*entre\s*contas|entre\s*contas|conta\s*propria|aplicacao|resgate|cdb|rdb|poupanca|pix\s*mesmo\s*cpf|ted\s*mesma\s*tit|doc\s*mesma\s*tit)\b/i;
+
+const TRANSFER_MOVEMENT_KEYWORD_REGEX =
+  /\b(pix|ted|doc|transf|transferencia|enviado|enviada|recebido|recebida|deposito|resgate|aplicacao|conta)\b/i;
+
+export interface InternalTransferSuggestion {
+  isSuggested: boolean;
+  suggestedCounterpartAccountId: string | null;
+}
+
+/**
+ * Detects whether a checking-account statement line looks like an internal transfer
+ * between own bank accounts (e.g., MESMA TITULARIDADE, TRANSF ENTRE CONTAS, APLICACAO,
+ * RESGATE, CDB, POUPANCA, another registered bank account name, or user's own name).
+ */
+export function detectInternalTransferSuggestion(
+  descricaoExtrato: string,
+  bankAccounts: BankAccountConfig[] = [],
+  selectedAccountId?: string | null,
+  userDisplayName?: string | null
+): InternalTransferSuggestion {
+  const normalized = normalizeSearchToken(descricaoExtrato || '');
+  const descTokens = normalized.split(/[^a-z0-9]+/).filter(Boolean);
+  const descTokenSet = new Set(descTokens);
+
+  const hasExplicitPhrase = INTERNAL_TRANSFER_PHRASE_REGEX.test(normalized);
+
+  // Never override explicit card invoice payment phrases unless explicit internal-transfer phrase exists
+  if (CARD_PAYMENT_PHRASE_REGEX.test(normalized) && !hasExplicitPhrase) {
+    return {
+      isSuggested: false,
+      suggestedCounterpartAccountId: null,
+    };
+  }
+
+  const otherAccounts = bankAccounts.filter((a) => a.id !== selectedAccountId);
+  const hasTransferKeyword = TRANSFER_MOVEMENT_KEYWORD_REGEX.test(normalized);
+
+  let matchedCounterpart: BankAccountConfig | null = null;
+  for (const acc of otherAccounts) {
+    if (textMentionsBankAccount(normalized, acc.nome)) {
+      matchedCounterpart = acc;
+      break;
+    }
+  }
+
+  let matchesUserName = false;
+  if (userDisplayName && userDisplayName.trim()) {
+    const userTokens = normalizeSearchToken(userDisplayName)
+      .split(/[^a-z0-9]+/)
+      .filter((t) => t.length >= 3 && !GENERIC_BANK_ACCOUNT_TOKENS.has(t));
+    const hits = userTokens.filter((t) => descTokenSet.has(t));
+    if (
+      (userTokens.length >= 2 && hits.length >= 2) ||
+      (userTokens.length === 1 && hits.length === 1 && hasTransferKeyword)
+    ) {
+      matchesUserName = true;
+    }
+  }
+
+  const isSuggested =
+    hasExplicitPhrase ||
+    matchesUserName ||
+    Boolean(matchedCounterpart && (hasTransferKeyword || hasExplicitPhrase));
+
+  const fallbackCounterpart = otherAccounts[0] || null;
+  return {
+    isSuggested,
+    suggestedCounterpartAccountId:
+      matchedCounterpart?.id || (isSuggested ? fallbackCounterpart?.id || null : null),
+  };
+}
+
+
 

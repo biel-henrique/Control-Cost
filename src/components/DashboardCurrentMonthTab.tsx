@@ -25,10 +25,16 @@ import {
   TrendingUp,
   Wallet,
 } from 'lucide-react';
-import type { Lancamento, ViewMode } from '../types/finance';
+import type {
+  CreditCardConfig,
+  InvoicePaymentRecord,
+  Lancamento,
+  ViewMode,
+} from '../types/finance';
 import {
   computeDailySpendingPace,
   computeDashboardMetrics,
+  computeMonthInvoicesSummary,
   computePaymentMethodBreakdown,
   formatBRL,
   formatCompetenciaLabel,
@@ -36,15 +42,19 @@ import {
   formatSignedBRL,
   type DailySpendingPacePoint,
 } from '../utils/finance';
+import { InvoiceStatusBadge, InvoiceStatusDetailModal } from './InvoicePaymentModal';
 
 interface DashboardCurrentMonthTabProps {
   lancamentos: Lancamento[];
   competencia: string;
   viewMode: ViewMode;
+  creditCards?: CreditCardConfig[];
+  invoicePayments?: InvoicePaymentRecord[];
   isDark: boolean;
   chartTooltipStyle: React.CSSProperties;
   chartTickColor: string;
   onChangeCompetencia: (comp: string) => void;
+  onUndoInvoicePayment: (paymentId: string, entryId?: string) => Promise<void>;
   onNavigateQuickAdd: () => void;
   onNavigateReconcile: () => void;
 }
@@ -116,16 +126,20 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
   lancamentos,
   competencia,
   viewMode,
+  creditCards = [],
+  invoicePayments = [],
   isDark,
   chartTooltipStyle,
   chartTickColor,
   onChangeCompetencia,
+  onUndoInvoicePayment,
   onNavigateQuickAdd,
   onNavigateReconcile,
 }) => {
   const [selectedCategory, setSelectedCategory] = useState<string | null>(null);
   const [chartType, setChartType] = useState<'pizza' | 'barras'>('pizza');
   const [barsReady, setBarsReady] = useState(false);
+  const [inspectCardId, setInspectCardId] = useState<string | null>(null);
 
   // Reset drill-down and replay progressive bar fill whenever the selected month or viewMode changes
   useEffect(() => {
@@ -145,18 +159,38 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
   }, [competencia, viewMode]);
 
   const metrics = useMemo(
-    () => computeDashboardMetrics(lancamentos, competencia, selectedCategory, viewMode),
-    [lancamentos, competencia, selectedCategory, viewMode]
+    () =>
+      computeDashboardMetrics(
+        lancamentos,
+        competencia,
+        selectedCategory,
+        viewMode,
+        creditCards
+      ),
+    [lancamentos, competencia, selectedCategory, viewMode, creditCards]
   );
 
   const paymentBreakdown = useMemo(
-    () => computePaymentMethodBreakdown(lancamentos, competencia, viewMode),
-    [lancamentos, competencia, viewMode]
+    () => computePaymentMethodBreakdown(lancamentos, competencia, viewMode, creditCards),
+    [lancamentos, competencia, viewMode, creditCards]
   );
 
   const dailyPace = useMemo(
-    () => computeDailySpendingPace(lancamentos, competencia, viewMode),
-    [lancamentos, competencia, viewMode]
+    () => computeDailySpendingPace(lancamentos, competencia, viewMode, creditCards),
+    [lancamentos, competencia, viewMode, creditCards]
+  );
+
+  const invoiceSummaries = useMemo(
+    () =>
+      viewMode === 'caixa' && creditCards.length > 0
+        ? computeMonthInvoicesSummary(lancamentos, creditCards, competencia, invoicePayments)
+        : [],
+    [viewMode, lancamentos, creditCards, competencia, invoicePayments]
+  );
+
+  const inspectedInvoiceSummary = useMemo(
+    () => invoiceSummaries.find((s) => s.card.id === inspectCardId) || null,
+    [invoiceSummaries, inspectCardId]
   );
 
   const handleSelectCategory = (cat: string) => {
@@ -349,6 +383,69 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
             </strong>{' '}
             do recebido
           </span>
+        </section>
+      )}
+
+      {/* Caixa View: Credit Card Invoices & Payment Status Strip */}
+      {viewMode === 'caixa' && invoiceSummaries.length > 0 && (
+        <section
+          aria-label="Faturas de cartão do mês"
+          data-testid="dashboard-invoices-section"
+          style={revealClass(65).style}
+          className={`rounded-2xl border border-slate-200/90 dark:border-slate-800 bg-white dark:bg-slate-900 p-4 sm:p-5 space-y-3 ${revealClass(65).className}`}
+        >
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <CreditCard className="h-4 w-4 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+              <h2 className="font-display text-sm font-bold text-slate-900 dark:text-white">
+                Faturas de Cartão · Caixa ({formatCompetenciaShort(competencia)})
+              </h2>
+            </div>
+            <span className="text-[11px] text-slate-500 dark:text-slate-400">
+              Toque em uma fatura para ver pagamentos ou desfazer quitação
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+            {invoiceSummaries.map((inv) => (
+              <button
+                key={inv.card.id}
+                type="button"
+                data-testid={`dashboard-invoice-card-${inv.card.id}`}
+                onClick={() => setInspectCardId(inv.card.id)}
+                className="flex flex-col justify-between gap-2 rounded-xl border border-slate-200/80 dark:border-slate-800 bg-slate-50/70 dark:bg-slate-950/50 hover:border-teal-500/60 dark:hover:border-teal-600/60 px-3.5 py-3 text-left transition-colors min-h-[76px]"
+              >
+                <div className="flex items-center justify-between gap-2 w-full">
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white truncate">
+                      {inv.card.nome}
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400 tabular-nums">
+                      Vence dia {String(inv.card.diaVencimento).padStart(2, '0')}
+                    </p>
+                  </div>
+                  <InvoiceStatusBadge status={inv.status} />
+                </div>
+
+                <div className="flex items-baseline justify-between gap-2 w-full pt-1 border-t border-slate-200/60 dark:border-slate-800/80">
+                  <span className="font-mono text-sm font-semibold text-slate-900 dark:text-white tabular-nums">
+                    {formatBRL(inv.totalFatura)}
+                  </span>
+                  <span className="text-[11px] text-slate-500 dark:text-slate-400 truncate tabular-nums">
+                    {inv.status === 'parcial'
+                      ? `Pago ${formatBRL(inv.valorPago)} · Restam ${formatBRL(inv.restante)}`
+                      : inv.status === 'paga'
+                      ? `Pago ${formatBRL(inv.valorPago)}`
+                      : inv.lancamentosCount > 0
+                      ? `${inv.lancamentosCount} ${
+                          inv.lancamentosCount === 1 ? 'lançamento' : 'lançamentos'
+                        }`
+                      : 'Sem gastos na fatura'}
+                  </span>
+                </div>
+              </button>
+            ))}
+          </div>
         </section>
       )}
 
@@ -1030,6 +1127,13 @@ export const DashboardCurrentMonthTab: React.FC<DashboardCurrentMonthTabProps> =
           </div>
         </>
       )}
+
+      <InvoiceStatusDetailModal
+        summary={inspectedInvoiceSummary}
+        onClose={() => setInspectCardId(null)}
+        onUndoInvoicePayment={onUndoInvoicePayment}
+        onNavigateReconcile={onNavigateReconcile}
+      />
     </div>
   );
 };

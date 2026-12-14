@@ -3,6 +3,7 @@ import {
   Calendar,
   Check,
   CreditCard,
+  Landmark,
   Loader2,
   Mic,
   Send,
@@ -16,6 +17,7 @@ import {
   FORMAS_PAGAMENTO,
   getCategoriesForTipo,
   getSubcategoriesFor,
+  type BankAccountConfig,
   type CreditCardConfig,
   type FormaPagamento,
   type Lancamento,
@@ -31,6 +33,7 @@ import {
   formatCompetenciaShort,
   formatDateBR,
   getCurrentCompetencia,
+  getDefaultBankAccount,
   getDefaultCreditCard,
   getTodayISO,
   parseBrazilianCurrency,
@@ -49,6 +52,7 @@ interface QuickChatEntryViewProps {
   competencia: string;
   userApiKey: string;
   creditCards: CreditCardConfig[];
+  bankAccounts: BankAccountConfig[];
   onSaveEntries: (entries: Omit<Lancamento, 'id'>[]) => Promise<void>;
   onNavigateList: (targetCompetencia?: string) => void;
   onNavigateSettings: () => void;
@@ -69,13 +73,16 @@ const MAX_RECORDING_SECONDS = 120;
 function createEmptyDraft(
   defaultCompetencia: string,
   creditCards: CreditCardConfig[],
+  bankAccounts: BankAccountConfig[] = [],
   tipo: TipoLancamento = 'despesa'
 ): ParsedExpenseDraft {
   const today = getTodayISO();
   const defaultCard = tipo === 'receita' ? null : getDefaultCreditCard(creditCards);
+  const defaultAccount = getDefaultBankAccount(bankAccounts);
   const formaPagamento: FormaPagamento = tipo === 'receita' ? 'Pix' : 'Crédito';
+  const isCredit = tipo === 'despesa' && formaPagamento === 'Crédito';
   const calculatedComp =
-    tipo === 'despesa' && formaPagamento === 'Crédito' && defaultCard
+    isCredit && defaultCard
       ? calculateCompetenciaForLancamento({
           dataCompra: today,
           formaPagamento,
@@ -93,8 +100,10 @@ function createEmptyDraft(
     categoria: tipo === 'receita' ? 'Pix Recebido' : 'Alimentação',
     subcategoria: tipo === 'receita' ? 'Transferência Pessoal' : 'Restaurantes',
     formaPagamento,
-    cartaoId: defaultCard?.id,
-    cartaoNome: defaultCard?.nome,
+    cartaoId: isCredit ? defaultCard?.id : undefined,
+    cartaoNome: isCredit ? defaultCard?.nome : undefined,
+    accountId: !isCredit ? defaultAccount?.id : undefined,
+    accountNome: !isCredit ? defaultAccount?.nome : undefined,
     parcelaAtual: 1,
     totalParcelas: 1,
     valor: 0,
@@ -108,6 +117,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
   competencia,
   userApiKey,
   creditCards,
+  bankAccounts,
   onSaveEntries,
   onNavigateList,
   onNavigateSettings,
@@ -137,38 +147,46 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
     {
       id: 'welcome',
       role: 'assistant',
-      text: 'Digite ou grave um áudio descrevendo um gasto ou recebimento (ex.: "200 mercado no crédito Nubank", "300 tênis na Centauro em 3x" ou "Recebi 650 no Pix") e eu preparo o lançamento com a fatura calculada automaticamente.',
+      text: 'Digite ou grave um áudio descrevendo um gasto ou recebimento (ex.: "200 mercado no crédito Nubank", "45 uber no pix do C6" ou "Recebi 650 no Pix") e eu preparo o lançamento automaticamente.',
     },
   ]);
 
   const [draft, setDraft] = useState<ParsedExpenseDraft | null>(null);
   const [manualDraft, setManualDraft] = useState<ParsedExpenseDraft>(() =>
-    createEmptyDraft(competencia, creditCards)
+    createEmptyDraft(competencia, creditCards, bankAccounts)
   );
   const [manualValorText, setManualValorText] = useState('');
   const [formErrors, setFormErrors] = useState<string[]>([]);
 
-  // If cards arrive asynchronously after mount, attach the default card to untouched manualDraft
+  // If cards/accounts arrive asynchronously after mount, attach default origin to untouched manualDraft
   useEffect(() => {
-    const def = getDefaultCreditCard(creditCards);
-    if (!def) return;
+    const defCard = getDefaultCreditCard(creditCards);
+    const defAccount = getDefaultBankAccount(bankAccounts);
     setManualDraft((prev) => {
-      if (prev.tipo === 'receita' || prev.formaPagamento !== 'Crédito' || prev.cartaoId) {
-        return prev;
+      const isCredit = prev.tipo !== 'receita' && prev.formaPagamento === 'Crédito';
+      if (isCredit && defCard && !prev.cartaoId) {
+        return {
+          ...prev,
+          cartaoId: defCard.id,
+          cartaoNome: defCard.nome,
+          competencia: calculateCompetenciaForLancamento({
+            dataCompra: prev.dataCompra,
+            formaPagamento: prev.formaPagamento,
+            tipo: prev.tipo,
+            card: defCard,
+          }),
+        };
       }
-      return {
-        ...prev,
-        cartaoId: def.id,
-        cartaoNome: def.nome,
-        competencia: calculateCompetenciaForLancamento({
-          dataCompra: prev.dataCompra,
-          formaPagamento: prev.formaPagamento,
-          tipo: prev.tipo,
-          card: def,
-        }),
-      };
+      if (!isCredit && defAccount && !prev.accountId) {
+        return {
+          ...prev,
+          accountId: defAccount.id,
+          accountNome: defAccount.nome,
+        };
+      }
+      return prev;
     });
-  }, [creditCards]);
+  }, [creditCards, bankAccounts]);
 
   const activeDraft = mode === 'chat' ? draft : manualDraft;
 
@@ -231,25 +249,28 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         referenceDate: getTodayISO(),
         defaultCompetencia: competencia,
         cardNames: creditCards.map((c) => c.nome),
+        accountNames: bankAccounts.map((a) => a.nome),
         apiKey: userApiKey,
       });
-      const billed = applyCardBillingToDraft(extracted, creditCards, textToSend);
+      const billed = applyCardBillingToDraft(extracted, creditCards, textToSend, bankAccounts);
       setDraft(billed);
       const tipoLabel = billed.tipo === 'receita' ? 'recebimento' : 'despesa';
       const parcelasInfo =
         billed.totalParcelas > 1
           ? ` em ${billed.totalParcelas}x`
           : '';
-      const cardInfo =
+      const originInfo =
         billed.formaPagamento === 'Crédito' && billed.cartaoNome
           ? ` no cartão ${billed.cartaoNome} (fatura de ${formatCompetenciaLabel(billed.competencia)})`
+          : billed.accountNome
+          ? ` (${billed.formaPagamento} · conta ${billed.accountNome})`
           : '';
       setMessages((prev) => [
         ...prev.map((m) => (m.hasPendingDraft ? { ...m, hasPendingDraft: false } : m)),
         {
           id: `a_${Date.now()}`,
           role: 'assistant',
-          text: `Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Confirme abaixo para salvar na lista.`,
+          text: `Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${originInfo}. Confirme abaixo para salvar na lista.`,
           hasPendingDraft: true,
         },
       ]);
@@ -302,17 +323,20 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         referenceDate: getTodayISO(),
         defaultCompetencia: competencia,
         cardNames: creditCards.map((c) => c.nome),
+        accountNames: bankAccounts.map((a) => a.nome),
         apiKey: userApiKey,
       });
 
-      const billed = applyCardBillingToDraft(extracted, creditCards, transcription);
+      const billed = applyCardBillingToDraft(extracted, creditCards, transcription, bankAccounts);
       setDraft(billed);
       const tipoLabel = billed.tipo === 'receita' ? 'recebimento' : 'despesa';
       const parcelasInfo =
         billed.totalParcelas > 1 ? ` em ${billed.totalParcelas}x` : '';
-      const cardInfo =
+      const originInfo =
         billed.formaPagamento === 'Crédito' && billed.cartaoNome
           ? ` no cartão ${billed.cartaoNome} (fatura de ${formatCompetenciaLabel(billed.competencia)})`
+          : billed.accountNome
+          ? ` (${billed.formaPagamento} · conta ${billed.accountNome})`
           : '';
       const durationLabel = formatRecordingDuration(Math.max(1, durationSecs));
       const spokenText = transcription || 'Áudio transcrito com sucesso';
@@ -329,7 +353,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
         {
           id: `a_voice_${Date.now()}`,
           role: 'assistant',
-          text: `Entendi pela sua fala: "${spokenText}". Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${cardInfo}. Confirme abaixo para salvar na lista.`,
+          text: `Entendi pela sua fala: "${spokenText}". Extraí ${tipoLabel} "${billed.estabelecimento}" (${billed.categoria} / ${billed.subcategoria}) no valor de ${formatBRL(billed.valor)}${parcelasInfo}${originInfo}. Confirme abaixo para salvar na lista.`,
           hasPendingDraft: true,
         },
       ]);
@@ -537,7 +561,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
           },
         ]);
       } else {
-        setManualDraft(createEmptyDraft(competencia, creditCards));
+        setManualDraft(createEmptyDraft(competencia, creditCards, bankAccounts));
         setManualValorText('');
         setMessages((prev) => [
           ...prev,
@@ -853,6 +877,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
               <DraftConfirmationForm
                 draft={draft}
                 creditCards={creditCards}
+                bankAccounts={bankAccounts}
                 subcategories={subcategoriesForCurrent}
                 previewInstallments={previewInstallments}
                 formErrors={formErrors}
@@ -873,6 +898,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
           <DraftConfirmationForm
             draft={manualDraft}
             creditCards={creditCards}
+            bankAccounts={bankAccounts}
             valorTextOverride={manualValorText}
             onValorTextChange={(raw) => {
               setManualValorText(raw);
@@ -887,7 +913,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
             onConfirm={handleConfirmSave}
             onNavigateSettings={onNavigateSettings}
             onCancel={() => {
-              setManualDraft(createEmptyDraft(competencia, creditCards));
+              setManualDraft(createEmptyDraft(competencia, creditCards, bankAccounts));
               setManualValorText('');
               setFormErrors([]);
             }}
@@ -902,6 +928,7 @@ export const QuickChatEntryView: React.FC<QuickChatEntryViewProps> = ({
 interface DraftConfirmationFormProps {
   draft: ParsedExpenseDraft;
   creditCards: CreditCardConfig[];
+  bankAccounts: BankAccountConfig[];
   valorTextOverride?: string;
   onValorTextChange?: (raw: string) => void;
   subcategories: string[];
@@ -918,6 +945,7 @@ interface DraftConfirmationFormProps {
 const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
   draft,
   creditCards,
+  bankAccounts,
   valorTextOverride,
   onValorTextChange,
   subcategories,
@@ -949,6 +977,21 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
     return null;
   }, [isCreditExpense, draft.cartaoId, draft.cartaoNome, creditCards]);
 
+  const selectedAccount = useMemo(() => {
+    if (isCreditExpense || bankAccounts.length === 0) return null;
+    if (draft.accountId) {
+      const byId = bankAccounts.find((a) => a.id === draft.accountId);
+      if (byId) return byId;
+    }
+    if (draft.accountNome) {
+      const byName = bankAccounts.find(
+        (a) => a.nome.toLowerCase() === draft.accountNome?.toLowerCase()
+      );
+      if (byName) return byName;
+    }
+    return getDefaultBankAccount(bankAccounts);
+  }, [isCreditExpense, draft.accountId, draft.accountNome, bankAccounts]);
+
   const autoCalculatedComp = useMemo(
     () =>
       calculateCompetenciaForLancamento({
@@ -970,6 +1013,7 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
     const firstSub = getSubcategoriesFor(nextTipo, firstCat)[0] || 'Diversos';
     const nextForma: FormaPagamento = nextTipo === 'receita' ? 'Pix' : 'Crédito';
     const nextCard = nextTipo === 'despesa' ? getDefaultCreditCard(creditCards) : null;
+    const nextAccount = nextTipo === 'receita' ? getDefaultBankAccount(bankAccounts) : null;
 
     onChange({
       tipo: nextTipo,
@@ -978,6 +1022,8 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
       formaPagamento: nextForma,
       cartaoId: nextCard?.id,
       cartaoNome: nextCard?.nome,
+      accountId: nextAccount?.id,
+      accountNome: nextAccount?.nome,
       competencia: calculateCompetenciaForLancamento({
         dataCompra: draft.dataCompra,
         formaPagamento: nextForma,
@@ -1006,6 +1052,8 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
         formaPagamento: nextForma,
         cartaoId: card?.id,
         cartaoNome: card?.nome,
+        accountId: undefined,
+        accountNome: undefined,
         competencia: calculateCompetenciaForLancamento({
           dataCompra: draft.dataCompra,
           formaPagamento: nextForma,
@@ -1014,10 +1062,13 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
         }),
       });
     } else {
+      const account = selectedAccount || getDefaultBankAccount(bankAccounts);
       onChange({
         formaPagamento: nextForma,
         cartaoId: undefined,
         cartaoNome: undefined,
+        accountId: account?.id,
+        accountNome: account?.nome,
         competencia: calculateCompetenciaForLancamento({
           dataCompra: draft.dataCompra,
           formaPagamento: nextForma,
@@ -1039,6 +1090,14 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
         tipo: draft.tipo,
         card,
       }),
+    });
+  };
+
+  const handleAccountChange = (accountId: string) => {
+    const acc = bankAccounts.find((a) => a.id === accountId) || null;
+    onChange({
+      accountId: acc?.id,
+      accountNome: acc?.nome,
     });
   };
 
@@ -1128,13 +1187,17 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
 
         <div>
           <p className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-            {isCreditExpense ? 'Cartão' : 'Pagamento'}
+            {isCreditExpense ? 'Cartão' : 'Pagamento / Conta'}
           </p>
           <p
             data-testid="preview-cartao"
             className="mt-0.5 font-semibold text-slate-900 dark:text-white truncate flex items-center gap-1.5"
           >
-            <CreditCard className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+            {isCreditExpense ? (
+              <CreditCard className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+            ) : (
+              <Landmark className="h-3.5 w-3.5 text-teal-700 dark:text-teal-400 shrink-0" aria-hidden="true" />
+            )}
             <span className="truncate">
               {isCreditExpense
                 ? selectedCard
@@ -1147,6 +1210,16 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
             <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
               Vira {String(selectedCard.diaFechamento).padStart(2, '0')} · Vence{' '}
               {String(selectedCard.diaVencimento).padStart(2, '0')}
+            </p>
+          )}
+          {!isCreditExpense && selectedAccount && (
+            <p className="mt-0.5 inline-flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 truncate">
+              <span
+                aria-hidden="true"
+                className="h-2 w-2 rounded-xs shrink-0"
+                style={{ backgroundColor: selectedAccount.cor }}
+              />
+              <span className="truncate">{selectedAccount.nome}</span>
             </p>
           )}
         </div>
@@ -1324,7 +1397,7 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
           </select>
         </div>
 
-        {isCreditExpense && (
+        {isCreditExpense ? (
           <div>
             <div className="flex items-center justify-between gap-2 mb-1">
               <label htmlFor="draft-cartao" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
@@ -1352,6 +1425,38 @@ const DraftConfirmationForm: React.FC<DraftConfirmationFormProps> = ({
                   {c.nome}
                   {c.padrao ? ' (Padrão)' : ''} · Vira {String(c.diaFechamento).padStart(2, '0')} / Vence{' '}
                   {String(c.diaVencimento).padStart(2, '0')}
+                </option>
+              ))}
+            </select>
+          </div>
+        ) : (
+          <div>
+            <div className="flex items-center justify-between gap-2 mb-1">
+              <label htmlFor="draft-conta" className="block text-xs font-medium text-slate-700 dark:text-slate-300">
+                Conta bancária
+              </label>
+              {bankAccounts.length === 0 && (
+                <button
+                  type="button"
+                  onClick={onNavigateSettings}
+                  className="text-[11px] font-medium text-teal-700 dark:text-teal-400 hover:underline"
+                >
+                  Cadastrar
+                </button>
+              )}
+            </div>
+            <select
+              id="draft-conta"
+              data-testid="draft-conta-select"
+              value={selectedAccount?.id || ''}
+              onChange={(e) => handleAccountChange(e.target.value)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+            >
+              {bankAccounts.length === 0 && <option value="">Conta principal</option>}
+              {bankAccounts.map((acc) => (
+                <option key={acc.id} value={acc.id}>
+                  {acc.nome}
+                  {acc.padrao ? ' (Principal)' : ''}
                 </option>
               ))}
             </select>

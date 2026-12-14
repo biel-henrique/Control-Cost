@@ -156,3 +156,33 @@ test('normalizeExtractedStatementLines normalizes structured Gemini extractions 
   assert.equal(lines[1].parcela, undefined);
 });
 
+test('normalizeParsedDraft extracts accountNome from AI aliases for sight expenses and income', () => {
+  const fromPix = normalizeParsedDraft(
+    {
+      tipo: 'despesa',
+      valor: 85,
+      estabelecimento: 'Farmácia',
+      formaPagamento: 'pix',
+      contaBancaria: 'C6 Bank',
+    },
+    { fallbackDate: '2026-12-13', fallbackCompetencia: '2026-12' }
+  );
+  assert.equal(fromPix.formaPagamento, 'Pix');
+  assert.equal(fromPix.accountNome, 'C6 Bank');
+  assert.equal(fromPix.cartaoNome, undefined);
+
+  const fromIncome = normalizeParsedDraft(
+    {
+      tipo: 'receita',
+      valor: 6800,
+      estabelecimento: 'Empresa Tech',
+      formaPagamento: 'Transferência',
+      banco: 'Itaú',
+    },
+    { fallbackDate: '2026-12-05', fallbackCompetencia: '2026-12' }
+  );
+  assert.equal(fromIncome.tipo, 'receita');
+  assert.equal(fromIncome.accountNome, 'Itaú');
+});
+
+

@@ -19,17 +19,21 @@ import {
   FORMAS_PAGAMENTO,
   getCategoriesForTipo,
   getSubcategoriesFor,
+  type BankAccountConfig,
   type ConciliacaoStatus,
   type CreditCardConfig,
   type FormaPagamento,
+  type InvoiceCardSummary,
+  type InvoicePaymentRecord,
   type Lancamento,
+  type OriginFilterValue,
   type TipoLancamento,
   type ViewMode,
 } from '../types/finance';
 import {
   addMonthsToCompetencia,
-  buildInstallmentStartMap,
   calculateCompetenciaForLancamento,
+  computeCardInvoiceSummary,
   computeStatementBalance,
   filterLancamentos,
   formatBRL,
@@ -37,22 +41,36 @@ import {
   formatCompetenciaShort,
   formatDateBR,
   formatSignedBRL,
+  getDefaultBankAccount,
+  getEffectiveBankAccountForLancamento,
+  getEffectiveCreditCardInvoiceCompetencia,
   getLancamentoPeriodMonth,
   isLancamentoIncludedInTotals,
+  resolveCreditCard,
   validateExpenseDraft,
 } from '../utils/finance';
+import { InvoiceStatusBadge } from './InvoicePaymentModal';
 import { ViewModeToggle } from './ViewModeToggle';
 
 interface LancamentosListViewProps {
   lancamentos: Lancamento[];
   competencia: string;
   viewMode: ViewMode;
+  showCaixaMode?: boolean;
   onChangeViewMode: (mode: ViewMode) => void;
   creditCards?: CreditCardConfig[];
+  bankAccounts?: BankAccountConfig[];
+  invoicePayments?: InvoicePaymentRecord[];
   lastSavedNotice?: {
     estabelecimento: string;
     competencia: string;
     dataCompra: string;
+    tipo?: Lancamento['tipo'];
+    formaPagamento?: Lancamento['formaPagamento'];
+    cartaoId?: string;
+    cartaoNome?: string;
+    accountId?: string;
+    accountNome?: string;
     count: number;
   } | null;
   onDismissLastSavedNotice?: () => void;
@@ -97,8 +115,11 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
   lancamentos,
   competencia,
   viewMode,
+  showCaixaMode = false,
   onChangeViewMode,
   creditCards = [],
+  bankAccounts = [],
+  invoicePayments = [],
   lastSavedNotice = null,
   onDismissLastSavedNotice,
   onChangeCompetencia,
@@ -108,6 +129,7 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
 }) => {
   const [scope, setScope] = useState<'mes' | 'todos'>('mes');
   const [tipoFilter, setTipoFilter] = useState<TipoLancamento | 'todos'>('todos');
+  const [originFilter, setOriginFilter] = useState<OriginFilterValue>('todas');
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<ConciliacaoStatus | 'todos'>('todos');
   const [categoryFilter, setCategoryFilter] = useState<string>('todas');
@@ -119,26 +141,41 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
   const [deletingItem, setDeletingItem] = useState<Lancamento | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
 
+  const defaultBankAccount = useMemo(
+    () => getDefaultBankAccount(bankAccounts),
+    [bankAccounts]
+  );
+
   const filtered = useMemo(
     () =>
       filterLancamentos(lancamentos, {
         competencia: scope === 'mes' ? competencia : 'todos',
         viewMode,
+        creditCards,
+        bankAccounts,
+        originFilter,
         tipo: tipoFilter,
         search,
         status: statusFilter,
         categoria: categoryFilter,
       }),
-    [lancamentos, scope, competencia, viewMode, tipoFilter, search, statusFilter, categoryFilter]
-  );
-
-  const installmentStartMap = useMemo(
-    () => buildInstallmentStartMap(lancamentos),
-    [lancamentos]
+    [
+      lancamentos,
+      scope,
+      competencia,
+      viewMode,
+      creditCards,
+      bankAccounts,
+      originFilter,
+      tipoFilter,
+      search,
+      statusFilter,
+      categoryFilter,
+    ]
   );
 
   const noticeTargetMonth = lastSavedNotice
-    ? getLancamentoPeriodMonth(lastSavedNotice, viewMode)
+    ? getLancamentoPeriodMonth(lastSavedNotice, viewMode, creditCards)
     : null;
 
   const filteredBalance = useMemo(
@@ -163,6 +200,36 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
       ) / 100,
     [filtered]
   );
+
+  const creditInvoiceSummaryMap = useMemo(() => {
+    const map = new Map<string, InvoiceCardSummary>();
+    if (creditCards.length === 0) return map;
+
+    for (const item of filtered) {
+      if (item.tipo === 'receita' || item.formaPagamento !== 'Crédito') continue;
+      const card = resolveCreditCard(creditCards, {
+        cartaoId: item.cartaoId,
+        cartaoNome: item.cartaoNome,
+      });
+      if (!card) continue;
+      const effectiveComp = getEffectiveCreditCardInvoiceCompetencia(item, creditCards);
+      if (!effectiveComp) continue;
+      const key = `${card.id}__${effectiveComp}`;
+      if (!map.has(key)) {
+        map.set(
+          key,
+          computeCardInvoiceSummary({
+            lancamentos,
+            card,
+            allCards: creditCards,
+            competencia: effectiveComp,
+            invoicePayments,
+          })
+        );
+      }
+    }
+    return map;
+  }, [filtered, lancamentos, creditCards, invoicePayments]);
 
   const filterCategoryOptions =
     tipoFilter === 'todos' ? ALL_CATEGORIAS_LIST : getCategoriesForTipo(tipoFilter);
@@ -303,7 +370,12 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
           </div>
         </div>
 
-        <ViewModeToggle viewMode={viewMode} onChange={onChangeViewMode} align="start" />
+        <ViewModeToggle
+          viewMode={viewMode}
+          onChange={onChangeViewMode}
+          showToggle={showCaixaMode}
+          align="start"
+        />
       </div>
 
       {scope === 'mes' &&
@@ -388,7 +460,7 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-12 gap-3">
-          <div className="md:col-span-6 relative">
+          <div className="md:col-span-4 relative">
             <Search
               className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400"
               aria-hidden="true"
@@ -401,9 +473,42 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
               type="search"
               value={search}
               onChange={(e) => setSearch(e.target.value)}
-              placeholder="Buscar estabelecimento, origem, detalhe ou extrato..."
+              placeholder="Buscar estabelecimento, conta, detalhe ou extrato..."
               className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 pl-10 pr-3.5 py-2.5 text-sm text-slate-900 dark:text-white placeholder:text-slate-400 focus:border-teal-600 focus:bg-white dark:focus:bg-slate-900 focus:outline-none min-h-[42px]"
             />
+          </div>
+
+          <div className="md:col-span-3">
+            <label htmlFor="lancamentos-origin-filter" className="sr-only">
+              Filtrar por conta ou cartão
+            </label>
+            <select
+              id="lancamentos-origin-filter"
+              data-testid="list-origin-filter"
+              value={originFilter}
+              onChange={(e) => setOriginFilter(e.target.value as OriginFilterValue)}
+              className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-950 px-3 py-2.5 text-sm text-slate-900 dark:text-white focus:border-teal-600 focus:outline-none min-h-[42px]"
+            >
+              <option value="todas">Todas as contas e cartões</option>
+              {bankAccounts.length > 0 && (
+                <optgroup label="Contas bancárias">
+                  {bankAccounts.map((acc) => (
+                    <option key={acc.id} value={`account:${acc.id}`}>
+                      Conta · {acc.nome}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {creditCards.length > 0 && (
+                <optgroup label="Cartões de crédito">
+                  {creditCards.map((card) => (
+                    <option key={card.id} value={`card:${card.id}`}>
+                      Cartão · {card.nome}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </select>
           </div>
 
           <div className="md:col-span-3">
@@ -425,7 +530,7 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
             </select>
           </div>
 
-          <div className="md:col-span-3">
+          <div className="md:col-span-2">
             <label htmlFor="lancamentos-status-filter" className="sr-only">
               Filtrar por conciliação
             </label>
@@ -486,6 +591,23 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     const st = STATUS_META[item.conciliado] || STATUS_META.pendente;
                     const StatusIcon = st.Icon;
                     const isReceita = item.tipo === 'receita';
+                    const isCreditExpense = !isReceita && item.formaPagamento === 'Crédito';
+                    const effectiveInvoiceComp = isCreditExpense
+                      ? getEffectiveCreditCardInvoiceCompetencia(item, creditCards) || item.competencia
+                      : '';
+                    const resolvedCard = isCreditExpense
+                      ? resolveCreditCard(creditCards, {
+                          cartaoId: item.cartaoId,
+                          cartaoNome: item.cartaoNome,
+                        })
+                      : null;
+                    const invoiceSummary =
+                      isCreditExpense && resolvedCard && effectiveInvoiceComp
+                        ? creditInvoiceSummaryMap.get(`${resolvedCard.id}__${effectiveInvoiceComp}`) || null
+                        : null;
+                    const effectiveAccount = !isCreditExpense
+                      ? getEffectiveBankAccountForLancamento(item, bankAccounts)
+                      : null;
                     const isEstornado = item.conciliado === 'estornado';
                     return (
                       <tr
@@ -496,13 +618,15 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                       >
                         <td className="py-3.5 pl-5 pr-3 font-mono text-xs text-slate-500 dark:text-slate-400 whitespace-nowrap tabular-nums">
                           <div>{formatDateBR(item.dataCompra)}</div>
-                          {(scope === 'todos' ||
-                            (viewMode === 'consumo' &&
-                              item.formaPagamento === 'Crédito' &&
-                              item.competencia !==
-                                getLancamentoPeriodMonth(item, 'consumo', installmentStartMap))) && (
-                            <div className="text-[11px] text-slate-400">
-                              Fatura {formatCompetenciaShort(item.competencia)}
+                          {isCreditExpense && effectiveInvoiceComp && (
+                            <div className="mt-1 flex items-center gap-1.5 font-sans">
+                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                                Fatura {formatCompetenciaShort(effectiveInvoiceComp)}
+                              </span>
+                              <InvoiceStatusBadge
+                                status={invoiceSummary?.status || 'em_aberto'}
+                                compact
+                              />
                             </div>
                           )}
                         </td>
@@ -546,13 +670,28 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                         </td>
                         <td className="py-3.5 px-3 text-xs text-slate-600 dark:text-slate-300 whitespace-nowrap tabular-nums">
                           <span>{item.formaPagamento}</span>
-                          {item.formaPagamento === 'Crédito' && item.cartaoNome && (
+                          {isCreditExpense && item.cartaoNome && (
                             <>
                               <span className="mx-1 text-slate-400" aria-hidden="true">
                                 ·
                               </span>
                               <span className="font-medium text-slate-800 dark:text-slate-200">
                                 {item.cartaoNome}
+                              </span>
+                            </>
+                          )}
+                          {!isCreditExpense && effectiveAccount && (
+                            <>
+                              <span className="mx-1 text-slate-400" aria-hidden="true">
+                                ·
+                              </span>
+                              <span className="inline-flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
+                                <span
+                                  className="h-2 w-2 rounded-xs shrink-0"
+                                  style={{ backgroundColor: effectiveAccount.cor }}
+                                  aria-hidden="true"
+                                />
+                                <span>{effectiveAccount.nome}</span>
                               </span>
                             </>
                           )}
@@ -631,6 +770,23 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
               const st = STATUS_META[item.conciliado] || STATUS_META.pendente;
               const StatusIcon = st.Icon;
               const isReceita = item.tipo === 'receita';
+              const isCreditExpense = !isReceita && item.formaPagamento === 'Crédito';
+              const effectiveInvoiceComp = isCreditExpense
+                ? getEffectiveCreditCardInvoiceCompetencia(item, creditCards) || item.competencia
+                : '';
+              const resolvedCard = isCreditExpense
+                ? resolveCreditCard(creditCards, {
+                    cartaoId: item.cartaoId,
+                    cartaoNome: item.cartaoNome,
+                  })
+                : null;
+              const invoiceSummary =
+                isCreditExpense && resolvedCard && effectiveInvoiceComp
+                  ? creditInvoiceSummaryMap.get(`${resolvedCard.id}__${effectiveInvoiceComp}`) || null
+                  : null;
+              const effectiveAccount = !isCreditExpense
+                ? getEffectiveBankAccountForLancamento(item, bankAccounts)
+                : null;
               const isEstornado = item.conciliado === 'estornado';
               return (
                 <article
@@ -667,17 +823,42 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                   </div>
 
                   <div className="flex items-start justify-between gap-2 text-xs text-slate-500 dark:text-slate-400">
-                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-0.5 min-w-0">
+                    <div className="flex flex-wrap items-center gap-x-1.5 gap-y-1 min-w-0">
                       <span>{formatDateBR(item.dataCompra)}</span>
+                      {isCreditExpense && effectiveInvoiceComp && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="text-slate-600 dark:text-slate-300 font-medium whitespace-nowrap">
+                            Fatura {formatCompetenciaShort(effectiveInvoiceComp)}
+                          </span>
+                          <InvoiceStatusBadge
+                            status={invoiceSummary?.status || 'em_aberto'}
+                            compact
+                          />
+                        </>
+                      )}
                       <span aria-hidden="true">·</span>
                       <span>{item.categoria}</span>
                       <span aria-hidden="true">·</span>
                       <span>{item.formaPagamento}</span>
-                      {item.formaPagamento === 'Crédito' && item.cartaoNome && (
+                      {isCreditExpense && item.cartaoNome && (
                         <>
                           <span aria-hidden="true">·</span>
                           <span className="font-medium text-slate-700 dark:text-slate-300">
                             {item.cartaoNome}
+                          </span>
+                        </>
+                      )}
+                      {!isCreditExpense && effectiveAccount && (
+                        <>
+                          <span aria-hidden="true">·</span>
+                          <span className="inline-flex items-center gap-1 font-medium text-slate-700 dark:text-slate-300">
+                            <span
+                              className="h-2 w-2 rounded-xs shrink-0"
+                              style={{ backgroundColor: effectiveAccount.cor }}
+                              aria-hidden="true"
+                            />
+                            <span>{effectiveAccount.nome}</span>
                           </span>
                         </>
                       )}
@@ -783,11 +964,20 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                   onClick={() => {
                     if (editingItem.tipo === 'despesa') return;
                     const cats = getCategoriesForTipo('despesa');
+                    const isCredit = editingItem.formaPagamento === 'Crédito';
+                    const acc = !isCredit
+                      ? getEffectiveBankAccountForLancamento(
+                          { ...editingItem, tipo: 'despesa' },
+                          bankAccounts
+                        ) || defaultBankAccount
+                      : null;
                     setEditingItem({
                       ...editingItem,
                       tipo: 'despesa',
                       categoria: cats[0],
                       subcategoria: getSubcategoriesFor('despesa', cats[0])[0] || 'Diversos',
+                      accountId: acc?.id,
+                      accountNome: acc?.nome,
                     });
                   }}
                   className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
@@ -803,11 +993,23 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                   onClick={() => {
                     if (editingItem.tipo === 'receita') return;
                     const firstCat = 'Pix Recebido';
+                    const nextForma =
+                      editingItem.formaPagamento === 'Crédito' ? 'Pix' : editingItem.formaPagamento;
+                    const acc =
+                      getEffectiveBankAccountForLancamento(
+                        { ...editingItem, tipo: 'receita', formaPagamento: nextForma },
+                        bankAccounts
+                      ) || defaultBankAccount;
                     setEditingItem({
                       ...editingItem,
                       tipo: 'receita',
+                      formaPagamento: nextForma,
                       categoria: firstCat,
                       subcategoria: getSubcategoriesFor('receita', firstCat)[0] || 'Diversos',
+                      cartaoId: undefined,
+                      cartaoNome: undefined,
+                      accountId: acc?.id,
+                      accountNome: acc?.nome,
                     });
                   }}
                   className={`rounded-lg px-3 py-2 text-xs font-semibold transition-colors min-h-[38px] ${
@@ -912,9 +1114,37 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     id="edit-data"
                     type="date"
                     value={editingItem.dataCompra}
-                    onChange={(e) =>
-                      setEditingItem({ ...editingItem, dataCompra: e.target.value })
-                    }
+                    onChange={(e) => {
+                      const nextData = e.target.value;
+                      let nextCompetencia = editingItem.competencia;
+                      if (/^\d{4}-\d{2}-\d{2}$/.test(nextData)) {
+                        const card =
+                          editingItem.tipo !== 'receita' && editingItem.formaPagamento === 'Crédito'
+                            ? resolveCreditCard(creditCards, {
+                                cartaoId: editingItem.cartaoId,
+                                cartaoNome: editingItem.cartaoNome,
+                              })
+                            : null;
+                        const baseComp = calculateCompetenciaForLancamento({
+                          dataCompra: nextData,
+                          formaPagamento: editingItem.formaPagamento,
+                          tipo: editingItem.tipo,
+                          card,
+                        });
+                        const totalParcelas = Math.max(1, Number(editingItem.totalParcelas) || 1);
+                        const startParcela = Math.max(1, Number(editingItem.parcelaInicial) || 1);
+                        const installmentOffset =
+                          totalParcelas > 1
+                            ? Math.max(0, (Number(editingItem.parcelaAtual) || 1) - startParcela)
+                            : 0;
+                        nextCompetencia = addMonthsToCompetencia(baseComp, installmentOffset);
+                      }
+                      setEditingItem({
+                        ...editingItem,
+                        dataCompra: nextData,
+                        competencia: nextCompetencia,
+                      });
+                    }}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
                   />
                 </div>
@@ -941,24 +1171,39 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                     value={editingItem.formaPagamento}
                     onChange={(e) => {
                       const nextForma = e.target.value as FormaPagamento;
-                      const card =
-                        nextForma === 'Crédito' && editingItem.tipo !== 'receita'
-                          ? creditCards.find((c) => c.id === editingItem.cartaoId) ||
-                            creditCards.find((c) => c.padrao) ||
-                            creditCards[0] ||
-                            null
-                          : null;
+                      const isCredit = nextForma === 'Crédito' && editingItem.tipo !== 'receita';
+                      const card = isCredit
+                        ? creditCards.find((c) => c.id === editingItem.cartaoId) ||
+                          creditCards.find((c) => c.padrao) ||
+                          creditCards[0] ||
+                          null
+                        : null;
+                      const acc = !isCredit
+                        ? getEffectiveBankAccountForLancamento(
+                            { ...editingItem, formaPagamento: nextForma },
+                            bankAccounts
+                          ) || defaultBankAccount
+                        : null;
+                      const baseComp = calculateCompetenciaForLancamento({
+                        dataCompra: editingItem.dataCompra,
+                        formaPagamento: nextForma,
+                        tipo: editingItem.tipo,
+                        card,
+                      });
+                      const totalParcelas = Math.max(1, Number(editingItem.totalParcelas) || 1);
+                      const startParcela = Math.max(1, Number(editingItem.parcelaInicial) || 1);
+                      const installmentOffset =
+                        totalParcelas > 1
+                          ? Math.max(0, (Number(editingItem.parcelaAtual) || 1) - startParcela)
+                          : 0;
                       setEditingItem({
                         ...editingItem,
                         formaPagamento: nextForma,
                         cartaoId: card?.id,
                         cartaoNome: card?.nome,
-                        competencia: calculateCompetenciaForLancamento({
-                          dataCompra: editingItem.dataCompra,
-                          formaPagamento: nextForma,
-                          tipo: editingItem.tipo,
-                          card,
-                        }),
+                        accountId: acc?.id,
+                        accountNome: acc?.nome,
+                        competencia: addMonthsToCompetencia(baseComp, installmentOffset),
                       });
                     }}
                     className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
@@ -982,16 +1227,25 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                         value={editingItem.cartaoId || ''}
                         onChange={(e) => {
                           const card = creditCards.find((c) => c.id === e.target.value) || null;
+                          const baseComp = calculateCompetenciaForLancamento({
+                            dataCompra: editingItem.dataCompra,
+                            formaPagamento: 'Crédito',
+                            tipo: editingItem.tipo,
+                            card,
+                          });
+                          const totalParcelas = Math.max(1, Number(editingItem.totalParcelas) || 1);
+                          const startParcela = Math.max(1, Number(editingItem.parcelaInicial) || 1);
+                          const installmentOffset =
+                            totalParcelas > 1
+                              ? Math.max(0, (Number(editingItem.parcelaAtual) || 1) - startParcela)
+                              : 0;
                           setEditingItem({
                             ...editingItem,
                             cartaoId: card?.id,
                             cartaoNome: card?.nome,
-                            competencia: calculateCompetenciaForLancamento({
-                              dataCompra: editingItem.dataCompra,
-                              formaPagamento: 'Crédito',
-                              tipo: editingItem.tipo,
-                              card,
-                            }),
+                            accountId: undefined,
+                            accountNome: undefined,
+                            competencia: addMonthsToCompetencia(baseComp, installmentOffset),
                           });
                         }}
                         className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
@@ -1001,6 +1255,39 @@ export const LancamentosListView: React.FC<LancamentosListViewProps> = ({
                           <option key={c.id} value={c.id}>
                             {c.nome} (fecha {String(c.diaFechamento).padStart(2, '0')} / vence{' '}
                             {String(c.diaVencimento).padStart(2, '0')})
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                {(editingItem.tipo === 'receita' || editingItem.formaPagamento !== 'Crédito') &&
+                  bankAccounts.length > 0 && (
+                    <div>
+                      <label htmlFor="edit-conta" className="block text-xs font-medium text-slate-700 dark:text-slate-300 mb-1">
+                        Conta bancária
+                      </label>
+                      <select
+                        id="edit-conta"
+                        data-testid="edit-conta-select"
+                        value={
+                          getEffectiveBankAccountForLancamento(editingItem, bankAccounts)?.id || ''
+                        }
+                        onChange={(e) => {
+                          const acc = bankAccounts.find((a) => a.id === e.target.value) || null;
+                          setEditingItem({
+                            ...editingItem,
+                            accountId: acc?.id,
+                            accountNome: acc?.nome,
+                            cartaoId: undefined,
+                            cartaoNome: undefined,
+                          });
+                        }}
+                        className="w-full rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-950 px-3 py-2 text-sm min-h-[42px]"
+                      >
+                        {bankAccounts.map((acc) => (
+                          <option key={acc.id} value={acc.id}>
+                            {acc.nome}
+                            {acc.padrao ? ' (Principal)' : ''}
                           </option>
                         ))}
                       </select>

@@ -19,7 +19,7 @@ import {
   TrendingDown,
   TrendingUp,
 } from 'lucide-react';
-import type { Lancamento, ViewMode } from '../types/finance';
+import type { CreditCardConfig, Lancamento, ViewMode } from '../types/finance';
 import {
   addMonthsToCompetencia,
   computeCategoryVariation,
@@ -37,6 +37,7 @@ interface DashboardEvolutionTabProps {
   lancamentos: Lancamento[];
   activeCompetencia: string;
   viewMode: ViewMode;
+  creditCards?: CreditCardConfig[];
   isDark: boolean;
   chartTickColor: string;
   onNavigateQuickAdd: () => void;
@@ -111,13 +112,14 @@ export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
   lancamentos,
   activeCompetencia,
   viewMode,
+  creditCards = [],
   isDark,
   chartTickColor,
   onNavigateQuickAdd,
 }) => {
   const availableMonths = useMemo(
-    () => getAvailableCompetencias(lancamentos, viewMode),
-    [lancamentos, viewMode]
+    () => getAvailableCompetencias(lancamentos, viewMode, creditCards),
+    [lancamentos, viewMode, creditCards]
   );
 
   const [revealed, setRevealed] = useState(false);
@@ -205,8 +207,8 @@ export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
   };
 
   const evolutionPoints = useMemo(
-    () => computeMonthlyEvolution(lancamentos, sortedSelected, viewMode),
-    [lancamentos, sortedSelected, viewMode]
+    () => computeMonthlyEvolution(lancamentos, sortedSelected, viewMode, creditCards),
+    [lancamentos, sortedSelected, viewMode, creditCards]
   );
 
   const periodTotals = useMemo(() => {
@@ -242,8 +244,15 @@ export const DashboardEvolutionTab: React.FC<DashboardEvolutionTabProps> = ({
   const comparisonReference = customPair?.reference || defaultComparisonPair.reference;
 
   const categoryVariations = useMemo(
-    () => computeCategoryVariation(lancamentos, comparisonCurrent, comparisonReference, viewMode),
-    [lancamentos, comparisonCurrent, comparisonReference, viewMode]
+    () =>
+      computeCategoryVariation(
+        lancamentos,
+        comparisonCurrent,
+        comparisonReference,
+        viewMode,
+        creditCards
+      ),
+    [lancamentos, comparisonCurrent, comparisonReference, viewMode, creditCards]
   );
 
   const variationTotals = useMemo(() => {

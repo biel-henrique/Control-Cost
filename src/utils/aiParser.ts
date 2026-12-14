@@ -277,6 +277,11 @@ export function normalizeParsedDraft(
   const rawCard = String(rec.cartaoNome ?? rec.cartao ?? '').trim();
   const cartaoNome = rawCard || undefined;
 
+  const rawAccount = String(
+    rec.accountNome ?? rec.contaNome ?? rec.contaBancaria ?? rec.conta ?? rec.banco ?? ''
+  ).trim();
+  const accountNome = rawAccount || undefined;
+
   const rawTotalParcelas = Number(rec.totalParcelas ?? rec.parcelas ?? 1);
   const totalParcelas =
     Number.isFinite(rawTotalParcelas) && rawTotalParcelas >= 1
@@ -303,6 +308,7 @@ export function normalizeParsedDraft(
     subcategoria,
     formaPagamento,
     cartaoNome,
+    accountNome,
     parcelaAtual,
     totalParcelas,
     valor,
